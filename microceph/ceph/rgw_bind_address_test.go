@@ -3,8 +3,10 @@ package ceph
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -78,7 +80,7 @@ func TestApplyRGWFrontendBindAddressIPv6TLS(t *testing.T) {
 	rec := &rgwOpsRecorder{}
 	defer rec.install(t)()
 
-	spec := rgwFrontendSpec{bindAddr: "fd00::1", port: 8080, sslPort: 8443, ssl: true, certPEM: []byte("certA"), keyPEM: []byte("keyA")}
+	spec := rgwFrontendSpec{bindAddr: "fd00::1", port: 8080, sslBindAddr: "fd00::1", sslPort: 8443, ssl: true, certPEM: []byte("certA"), keyPEM: []byte("keyA")}
 	_, err := applyTestRGWFrontend(spec, []string{"mon1"}, true)
 	require.NoError(t, err)
 
@@ -88,40 +90,81 @@ func TestApplyRGWFrontendBindAddressIPv6TLS(t *testing.T) {
 	assert.NotContains(t, conf, "ssl_port=")
 }
 
-// TestRGWConfListenerParsing verifies ports and the bind address are read
-// from both frontend forms, and a malformed endpoint is rejected.
+// TestRGWConfListenerParsing verifies each listener is read from both
+// frontend forms with its own address and port, that an endpoint without a
+// port gets beast's default, and that a malformed endpoint is rejected.
 func TestRGWConfListenerParsing(t *testing.T) {
 	tests := []struct {
-		name        string
-		line        string
-		err         bool
-		wantAddr    string
-		wantPort    int
-		wantSSLPort int
+		name       string
+		line       string
+		err        bool
+		wantPlain  rgwListener
+		wantSecure rgwListener
 	}{
 		{name: "ports", line: "rgw frontends = beast port=80 ssl_port=443 ssl_certificate=/c ssl_private_key=/k",
-			wantPort: 80, wantSSLPort: 443},
+			wantPlain: rgwListener{port: 80}, wantSecure: rgwListener{port: 443}},
 		{name: "ipv4 endpoints", line: "rgw frontends = beast endpoint=10.0.0.5:80 ssl_endpoint=10.0.0.5:443 ssl_certificate=/c ssl_private_key=/k",
-			wantAddr: "10.0.0.5", wantPort: 80, wantSSLPort: 443},
+			wantPlain: rgwListener{addr: "10.0.0.5", port: 80}, wantSecure: rgwListener{addr: "10.0.0.5", port: 443}},
 		{name: "ipv6 tls only", line: "rgw frontends = beast ssl_endpoint=[fd00::1]:443 ssl_certificate=/c ssl_private_key=/k",
-			wantAddr: "fd00::1", wantSSLPort: 443},
-		{name: "endpoint without port", line: "rgw frontends = beast endpoint=10.0.0.5", err: true},
+			wantSecure: rgwListener{addr: "fd00::1", port: 443}},
+		{name: "mixed forms keep their own address", line: "rgw frontends = beast endpoint=10.0.0.5:8080 ssl_port=8443 ssl_certificate=/c ssl_private_key=/k",
+			wantPlain: rgwListener{addr: "10.0.0.5", port: 8080}, wantSecure: rgwListener{port: 8443}},
+		{name: "endpoint without port", line: "rgw frontends = beast endpoint=10.0.0.5",
+			wantPlain: rgwListener{addr: "10.0.0.5", port: 80}},
+		{name: "bracketed ipv6 without port", line: "rgw frontends = beast endpoint=[fd00::1] ssl_endpoint=[fd00::1] ssl_certificate=/c ssl_private_key=/k",
+			wantPlain: rgwListener{addr: "fd00::1", port: 80}, wantSecure: rgwListener{addr: "fd00::1", port: 443}},
+		{name: "bare ipv6 without port", line: "rgw frontends = beast endpoint=fd00::1",
+			wantPlain: rgwListener{addr: "fd00::1", port: 80}},
+		{name: "hostname endpoint", line: "rgw frontends = beast endpoint=rgw.example.com", err: true},
+		{name: "named port", line: "rgw frontends = beast endpoint=10.0.0.5:http", err: true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := []byte("[client.radosgw.gateway]\n" + tc.line + "\n")
-			port, sslPort, err := rgwConfPorts(conf)
+			plain, secure, err := rgwConfListeners(conf)
 			if tc.err {
 				require.Error(t, err)
+				assert.ErrorIs(t, err, ErrPlacementOperationFailed)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantPort, port)
-			assert.Equal(t, tc.wantSSLPort, sslPort)
-			assert.Equal(t, tc.wantAddr, rgwConfBindAddress(conf))
+			assert.Equal(t, tc.wantPlain, plain)
+			assert.Equal(t, tc.wantSecure, secure)
 		})
 	}
+}
+
+// TestRollbackRestoresHandWrittenEndpoint verifies a rollback can return to
+// a frontend line written by hand with an endpoint that relies on beast's
+// default port, and probes that listener where it actually listens.
+func TestRollbackRestoresHandWrittenEndpoint(t *testing.T) {
+	defer setupRGWPaths(t)()
+	rec := &rgwOpsRecorder{}
+	defer rec.install(t)()
+
+	_, err := applyTestRGWFrontend(rgwFrontendSpec{port: 80}, []string{"mon1"}, true)
+	require.NoError(t, err)
+	rec.active = true
+	handWritten := "rgw frontends = beast port=8080 endpoint=192.0.2.10"
+	conf := replaceRGWFrontendLine([]byte(readTestConf(t)), handWritten)
+	require.NoError(t, os.WriteFile(rgwConfPath(), conf, 0644))
+
+	var probed []rgwFrontendSpec
+	recorded := checkRGWReadyFunc
+	checkRGWReadyFunc = func(spec rgwFrontendSpec) error {
+		probed = append(probed, spec)
+		return recorded(spec)
+	}
+	// The new address is not assigned to this member, so it never gets ready.
+	rec.readyFailures = map[int]error{2: errors.New("cannot assign requested address")}
+
+	_, err = applyTestRGWFrontend(rgwFrontendSpec{bindAddr: "192.0.2.20", port: 8080}, []string{"mon1"}, true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "previous configuration restored")
+	assert.Contains(t, readTestConf(t), handWritten+"\n")
+	require.Len(t, probed, 2)
+	assert.Equal(t, rgwFrontendSpec{bindAddr: "192.0.2.10", port: 80}, probed[1], "the restored listener must be probed on its own address and default port")
 }
 
 // TestRGWProbeHost verifies the readiness probe dials the bound address, and
@@ -165,7 +208,7 @@ func TestUpdateRGWCertificatesKeepsBindAddress(t *testing.T) {
 	certA, keyA := genTestTLSPair(t)
 	certAPEM, _ := base64.StdEncoding.DecodeString(certA)
 	keyAPEM, _ := base64.StdEncoding.DecodeString(keyA)
-	specA := rgwFrontendSpec{bindAddr: "10.75.254.1", sslPort: 8443, ssl: true, certPEM: certAPEM, keyPEM: keyAPEM}
+	specA := rgwFrontendSpec{sslBindAddr: "10.75.254.1", sslPort: 8443, ssl: true, certPEM: certAPEM, keyPEM: keyAPEM}
 	_, err := applyTestRGWFrontend(specA, []string{"mon1"}, true)
 	require.NoError(t, err)
 	rec.active = true

@@ -124,12 +124,13 @@ func (rgw *RgwServicePlacement) ServiceInit(ctx context.Context, s interfaces.St
 	}
 
 	spec := rgwFrontendSpec{
-		bindAddr: rgw.BindAddress,
-		port:     rgw.effPort,
-		sslPort:  rgw.effSSLPort,
-		ssl:      *rgw.SSL,
-		certPEM:  rgw.certPEM,
-		keyPEM:   rgw.keyPEM,
+		bindAddr:    rgw.BindAddress,
+		port:        rgw.effPort,
+		sslBindAddr: rgw.BindAddress,
+		sslPort:     rgw.effSSLPort,
+		ssl:         *rgw.SSL,
+		certPEM:     rgw.certPEM,
+		keyPEM:      rgw.keyPEM,
 	}
 	if spec.ssl && spec.certPEM == nil {
 		// ssl=true with no supplied material: reuse the local pair, or fail
