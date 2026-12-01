@@ -86,15 +86,27 @@ func SendServicePlacementReq(ctx context.Context, c mcTypes.Client, data *types.
 
 // CheckRGWPlacementSupport verifies the target understands explicit TLS intent.
 func CheckRGWPlacementSupport(ctx context.Context, c mcTypes.Client, target string) error {
+	return checkTargetCapability(ctx, c, target, "placement-rgw", "RGW placement")
+}
+
+// CheckRGWBindAddressSupport verifies the target understands an RGW bind
+// address. An older member would ignore it and listen on every address.
+func CheckRGWBindAddressSupport(ctx context.Context, c mcTypes.Client, target string) error {
+	return checkTargetCapability(ctx, c, target, "rgw-bind-address", "RGW bind address")
+}
+
+// checkTargetCapability refuses a target that does not advertise capability,
+// including one so old that it has no capabilities endpoint at all.
+func checkTargetCapability(ctx context.Context, c mcTypes.Client, target, capability, feature string) error {
 	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var capabilities types.Capabilities
 	err := c.UseTarget(target).Query(queryCtx, http.MethodGet, types.ExtendedPathPrefix, &api.NewURL().Path("cluster", "capabilities").URL, nil, &capabilities)
 	if err != nil && !api.StatusErrorCheck(err, http.StatusNotFound) {
-		return fmt.Errorf("failed to query RGW placement support for %s: %w", target, err)
+		return fmt.Errorf("failed to query %s support for %s: %w", feature, target, err)
 	}
-	if !slices.Contains(capabilities.Supported, "placement-rgw") {
-		return api.StatusErrorf(http.StatusBadRequest, "placement-rgw capability is unavailable for member %s", target)
+	if !slices.Contains(capabilities.Supported, capability) {
+		return api.StatusErrorf(http.StatusBadRequest, "%s capability is unavailable for member %s", capability, target)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/canonical/microcluster/v3/microcluster"
 	"github.com/spf13/cobra"
@@ -16,6 +17,7 @@ type cmdEnableRGW struct {
 	common             *CmdControl
 	wait               bool
 	flagBindAddress    string
+	bindAddressSet     bool
 	flagPort           int
 	flagSSLPort        int
 	flagSSLCertificate string
@@ -40,8 +42,24 @@ func (c *cmdEnableRGW) Command() *cobra.Command {
 	return cmd
 }
 
+// validateBindAddress rejects --bind-address with an empty value. Running
+// with an unset variable, as in --bind-address "$RGW_IP", would otherwise move
+// a bound gateway back to every address; leaving the flag out still does that.
+func (c *cmdEnableRGW) validateBindAddress() error {
+	if c.bindAddressSet && c.flagBindAddress == "" {
+		return errors.New("--bind-address cannot be empty; omit the flag to listen on every address")
+	}
+	return nil
+}
+
 // Run handles the enable rgw command.
 func (c *cmdEnableRGW) Run(cmd *cobra.Command, args []string) error {
+	c.bindAddressSet = cmd.Flags().Changed("bind-address")
+	err := c.validateBindAddress()
+	if err != nil {
+		return err
+	}
+
 	m, err := microcluster.App(microcluster.Args{StateDir: c.common.FlagStateDir})
 	if err != nil {
 		return err
@@ -50,6 +68,14 @@ func (c *cmdEnableRGW) Run(cmd *cobra.Command, args []string) error {
 	cli, err := m.LocalClient()
 	if err != nil {
 		return err
+	}
+
+	if c.bindAddressSet {
+		// An older target would ignore the address and listen everywhere.
+		err = client.CheckRGWBindAddressSupport(context.Background(), cli, c.flagTarget)
+		if err != nil {
+			return err
+		}
 	}
 
 	jsp, err := json.Marshal(ceph.RgwServicePlacement{BindAddress: c.flagBindAddress, Port: c.flagPort, SSLPort: c.flagSSLPort, SSLCertificate: c.flagSSLCertificate, SSLPrivateKey: c.flagSSLPrivateKey})
