@@ -424,10 +424,10 @@ func TestPostPlacementCheckFailureRollsBack(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrPlacementOperationFailed)
 
-	port, sslPort, parseErr := rgwConfPorts([]byte(readTestConf(t)))
+	plain, secure, parseErr := rgwConfListeners([]byte(readTestConf(t)))
 	require.NoError(t, parseErr)
-	assert.Equal(t, 80, port)
-	assert.Zero(t, sslPort)
+	assert.Equal(t, 80, plain.port)
+	assert.Zero(t, secure.port)
 	// The monitor line on disk is owned by the refresher, not the apply.
 	assert.Contains(t, readTestConf(t), "mon host = mon1")
 	assert.Equal(t, 2, rec.restarts, "the change restart plus the rollback restart")
@@ -455,10 +455,10 @@ func TestDbUpdateFailureRollsBack(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrPlacementOperationFailed)
 
-	port, sslPort, parseErr := rgwConfPorts([]byte(readTestConf(t)))
+	plain, secure, parseErr := rgwConfListeners([]byte(readTestConf(t)))
 	require.NoError(t, parseErr)
-	assert.Equal(t, 80, port)
-	assert.Zero(t, sslPort)
+	assert.Equal(t, 80, plain.port)
+	assert.Zero(t, secure.port)
 	// The monitor line on disk is owned by the refresher, not the apply.
 	assert.Contains(t, readTestConf(t), "mon host = mon1")
 	assert.Equal(t, 2, rec.restarts, "the change restart plus the rollback restart")

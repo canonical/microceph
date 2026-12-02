@@ -17,6 +17,8 @@ var CapabilitiesSupported = []string{
 	"declarative-placement",
 	// RGW placement accepts explicit frontend intent and reports applied settings.
 	"placement-rgw",
+	// RGW service placement accepts BindAddress; an older member would ignore it.
+	"rgw-bind-address",
 }
 
 // capabilitiesCmd is the cluster capabilities endpoint (CE142).
