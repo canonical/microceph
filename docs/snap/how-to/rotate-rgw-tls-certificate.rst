@@ -1,3 +1,6 @@
+.. meta::
+   :description: Rotate the TLS certificate and private key of a MicroCeph RGW service, with or without an immediate restart, and verify the certificate it serves.
+
 .. _rotate-rgw-tls-certificates:
 
 Rotate RGW TLS certificates
@@ -66,14 +69,18 @@ Verify the certificate
 ----------------------
 
 After restarting the RGW service, verify that the new certificate is being
-served. The SSL port is the value passed to ``microceph enable rgw --ssl-port``
-(default: 443). You can confirm the port by inspecting the RGW configuration:
+served. First find the SSL listener in the RGW configuration:
 
 .. code-block:: none
 
-   sudo grep ssl_port /var/snap/microceph/current/conf/radosgw.conf
+   sudo grep -oE 'ssl_(port|endpoint)=[^ ]+' /var/snap/microceph/current/conf/radosgw.conf
 
-Then verify with:
+The output is ``ssl_port=<port>`` when RGW listens on every address, or
+``ssl_endpoint=<address>:<port>`` when RGW was enabled with ``--bind-address``.
+The port is the value passed to ``microceph enable rgw --ssl-port``
+(default: 443).
+
+For ``ssl_port``, verify on the node itself with:
 
 .. code-block:: none
 
@@ -81,3 +88,15 @@ Then verify with:
      | openssl x509 -noout -subject -dates
 
 Replace ``443`` with your configured SSL port if different.
+
+For ``ssl_endpoint``, RGW does not answer on ``localhost``. Connect to the
+address and port listed there instead. For example, for
+``ssl_endpoint=10.111.153.78:443``:
+
+.. code-block:: none
+
+   echo | openssl s_client -connect 10.111.153.78:443 2>/dev/null \
+     | openssl x509 -noout -subject -dates
+
+An IPv6 address is listed in brackets, such as ``ssl_endpoint=[fd00::1]:443``.
+Keep the brackets when you pass it to ``-connect``.

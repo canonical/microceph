@@ -33,4 +33,5 @@ func TestCapabilitiesGet(t *testing.T) {
 	assert.Contains(t, raw.Metadata.Supported, "ceph-only-bootstrap")
 	assert.Contains(t, raw.Metadata.Supported, "declarative-placement")
 	assert.Contains(t, raw.Metadata.Supported, "placement-rgw", "object-shaped RGW placement capability must be advertised")
+	assert.Contains(t, raw.Metadata.Supported, "rgw-bind-address", "the CLI refuses --bind-address on a member without it")
 }

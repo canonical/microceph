@@ -56,12 +56,18 @@ func rgwTLSRoot() string {
 }
 
 // rgwFrontendSpec contains validated, effective settings and decoded TLS material.
+// An empty bindAddr or sslBindAddr keeps the beast port or ssl_port option,
+// which listens on every address; a set one renders the endpoint or
+// ssl_endpoint option instead. Each listener keeps its own address, so a
+// frontend line written by hand is probed where it actually listens.
 type rgwFrontendSpec struct {
-	port    int
-	sslPort int
-	ssl     bool
-	certPEM []byte
-	keyPEM  []byte
+	bindAddr    string
+	port        int
+	sslBindAddr string
+	sslPort     int
+	ssl         bool
+	certPEM     []byte
+	keyPEM      []byte
 }
 
 // TLS material lives in generations: one directory per certificate and key
@@ -118,24 +124,83 @@ func rgwConfTLSPaths(conf []byte) (string, string) {
 	return certPath, keyPath
 }
 
-func rgwConfPorts(conf []byte) (int, int, error) {
-	var port, sslPort int
+// Beast listens on these ports when an endpoint or ssl_endpoint option names
+// an address without one.
+const (
+	rgwBeastDefaultPort    = 80
+	rgwBeastDefaultSSLPort = 443
+)
+
+// rgwListener is one beast listener: the address it binds to ("" for every
+// address) and its port.
+type rgwListener struct {
+	addr string
+	port int
+}
+
+// parseRGWEndpoint reads an endpoint or ssl_endpoint value. Beast accepts an
+// address without a port and then listens on defaultPort.
+func parseRGWEndpoint(value string, defaultPort int) (rgwListener, error) {
+	host, portText, err := net.SplitHostPort(value)
+	if err != nil {
+		// No port: a bare IPv4 address, or an IPv6 one with or without brackets.
+		host = strings.TrimSuffix(strings.TrimPrefix(value, "["), "]")
+		if net.ParseIP(host) == nil {
+			return rgwListener{}, fmt.Errorf("%w: invalid RGW listener endpoint", ErrPlacementOperationFailed)
+		}
+		return rgwListener{addr: host, port: defaultPort}, nil
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		return rgwListener{}, fmt.Errorf("%w: invalid RGW listener port", ErrPlacementOperationFailed)
+	}
+	return rgwListener{addr: host, port: port}, nil
+}
+
+// rgwConfListeners reads the plain and the TLS listener from either the
+// port/ssl_port or the endpoint/ssl_endpoint form of the frontend line. When
+// a line declares several listeners of one kind, the last one wins.
+func rgwConfListeners(conf []byte) (rgwListener, rgwListener, error) {
+	var plain, secure rgwListener
 	for _, token := range strings.Fields(rgwFrontendLine(conf)) {
 		name, value, found := strings.Cut(token, "=")
-		if !found || (name != "port" && name != "ssl_port") {
+		if !found {
 			continue
 		}
-		number, err := strconv.Atoi(value)
-		if err != nil {
-			return 0, 0, fmt.Errorf("%w: invalid RGW listener port", ErrPlacementOperationFailed)
+		var listener rgwListener
+		var err error
+		switch name {
+		case "port", "ssl_port":
+			listener.port, err = strconv.Atoi(value)
+			if err != nil {
+				err = fmt.Errorf("%w: invalid RGW listener port", ErrPlacementOperationFailed)
+			}
+		case "endpoint":
+			listener, err = parseRGWEndpoint(value, rgwBeastDefaultPort)
+		case "ssl_endpoint":
+			listener, err = parseRGWEndpoint(value, rgwBeastDefaultSSLPort)
+		default:
+			continue
 		}
-		if name == "port" {
-			port = number
+		if err != nil {
+			return rgwListener{}, rgwListener{}, err
+		}
+		if name == "port" || name == "endpoint" {
+			plain = listener
 		} else {
-			sslPort = number
+			secure = listener
 		}
 	}
-	return port, sslPort, nil
+	return plain, secure, nil
+}
+
+// rgwEndpoint formats an endpoint option value, bracketing IPv6 addresses as
+// beast expects. It returns "" when no bind address is set.
+func rgwEndpoint(bindAddr string, port int) string {
+	if bindAddr == "" {
+		return ""
+	}
+	return net.JoinHostPort(bindAddr, strconv.Itoa(port))
 }
 
 func resolveRGWTLSReuse(conf []byte) ([]byte, []byte, error) {
@@ -286,15 +351,16 @@ func rgwFrontendFromConfig(conf []byte) (rgwFrontendSpec, error) {
 	if !strings.HasPrefix(rgwFrontendLine(conf), "rgw frontends = beast ") {
 		return spec, errors.New("RGW configuration has no supported frontend")
 	}
-	port, sslPort, err := rgwConfPorts(conf)
+	plain, secure, err := rgwConfListeners(conf)
 	if err != nil {
 		return spec, err
 	}
+	port, sslPort := plain.port, secure.port
 	if port < 0 || port > 65535 || sslPort < 0 || sslPort > 65535 || port == sslPort {
 		return spec, errors.New("RGW configuration has invalid listener ports")
 	}
 	certPath, keyPath := rgwConfTLSPaths(conf)
-	spec = rgwFrontendSpec{port: port, sslPort: sslPort, ssl: sslPort != 0}
+	spec = rgwFrontendSpec{bindAddr: plain.addr, port: port, sslBindAddr: secure.addr, sslPort: sslPort, ssl: sslPort != 0}
 	if !spec.ssl {
 		if certPath != "" || keyPath != "" {
 			return spec, errors.New("RGW TLS material has no TLS listener")
@@ -564,6 +630,7 @@ func applyRGWFrontend(spec rgwFrontendSpec, monitors []string, restartOnChange b
 	config := map[string]any{
 		"runDir": paths.RunPath, "monitors": strings.Join(monitors, ","),
 		"rgwPort": spec.port, "sslPort": spec.sslPort,
+		"rgwEndpoint": rgwEndpoint(spec.bindAddr, spec.port), "sslEndpoint": rgwEndpoint(spec.sslBindAddr, spec.sslPort),
 		"sslCertificatePath": certPath, "sslPrivateKeyPath": keyPath,
 	}
 	desired, err := newRadosGWConfig(paths.ConfPath).RenderConfig(config)
@@ -741,11 +808,28 @@ func checkRGWHTTPFrontend(conn net.Conn) error {
 	return errors.New("RGW HTTP listener did not return a ready S3 response")
 }
 
+// rgwProbeHost returns the address the readiness probe dials. A gateway bound
+// to one address does not answer on loopback, so the probe has to use that
+// address; a wildcard address listens on loopback of its own family.
+func rgwProbeHost(bindAddr string) string {
+	ip := net.ParseIP(bindAddr)
+	if ip == nil {
+		return "127.0.0.1"
+	}
+	if ip.IsUnspecified() {
+		if ip.To4() != nil {
+			return "127.0.0.1"
+		}
+		return "::1"
+	}
+	return bindAddr
+}
+
 // Local readiness pins the supplied certificate, not a public DNS name or CA.
 func checkRGWFrontend(spec rgwFrontendSpec) error {
 	dialer := &net.Dialer{Timeout: time.Second}
 	if spec.port != 0 {
-		conn, err := dialer.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(spec.port)))
+		conn, err := dialer.Dial("tcp", net.JoinHostPort(rgwProbeHost(spec.bindAddr), strconv.Itoa(spec.port)))
 		if err != nil {
 			return err
 		}
@@ -769,7 +853,7 @@ func checkRGWFrontend(spec rgwFrontendSpec) error {
 			break
 		}
 	}
-	conn, err := dialer.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(spec.sslPort)))
+	conn, err := dialer.Dial("tcp", net.JoinHostPort(rgwProbeHost(spec.sslBindAddr), strconv.Itoa(spec.sslPort)))
 	if err != nil {
 		return err
 	}
@@ -824,7 +908,7 @@ func UpdateRGWCertificates(ctx context.Context, s interfaces.StateInterface, cer
 	if certPath == "" || keyPath == "" {
 		return fmt.Errorf("%w: RGW is not configured with TLS", ErrPlacementOperationFailed)
 	}
-	port, sslPort, err := rgwConfPorts(conf)
+	plain, secure, err := rgwConfListeners(conf)
 	if err != nil {
 		return err
 	}
@@ -832,7 +916,9 @@ func UpdateRGWCertificates(ctx context.Context, s interfaces.StateInterface, cer
 	if err != nil {
 		return err
 	}
-	_, err = applyRGWFrontend(rgwFrontendSpec{port: port, sslPort: sslPort, ssl: true, certPEM: cert, keyPEM: key}, monitors, restart)
+	// Keep the listeners the gateway already has; only the pair changes.
+	spec := rgwFrontendSpec{bindAddr: plain.addr, port: plain.port, sslBindAddr: secure.addr, sslPort: secure.port, ssl: true, certPEM: cert, keyPEM: key}
+	_, err = applyRGWFrontend(spec, monitors, restart)
 	if err != nil || !restart {
 		return err
 	}

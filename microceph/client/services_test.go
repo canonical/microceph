@@ -70,3 +70,32 @@ func TestCheckRGWPlacementSupport(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckRGWBindAddressSupport verifies --bind-address is only sent to a
+// target that advertises rgw-bind-address; a member that only knows RGW
+// placement would silently listen on every address.
+func TestCheckRGWBindAddressSupport(t *testing.T) {
+	cases := []struct {
+		name      string
+		client    *capabilityClient
+		wantErr   bool
+		wantIs400 bool
+	}{
+		{"supported", &capabilityClient{response: types.Capabilities{Supported: []string{"placement-rgw", "rgw-bind-address"}}}, false, false},
+		{"placement only", &capabilityClient{response: types.Capabilities{Supported: []string{"placement-rgw"}}}, true, true},
+		{"endpoint absent on old snap", &capabilityClient{err: api.StatusErrorf(http.StatusNotFound, "not found")}, true, true},
+		{"transport failure", &capabilityClient{err: errors.New("connection refused")}, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckRGWBindAddressSupport(context.Background(), tc.client, "node-b")
+			assert.Equal(t, "node-b", tc.client.target, "the target member itself must be queried")
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, tc.wantIs400, api.StatusErrorCheck(err, http.StatusBadRequest))
+		})
+	}
+}
