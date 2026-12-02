@@ -66,6 +66,13 @@ type ClientSessionInfo struct {
 	ConFeaturesRelease string
 	RemoteHost         string
 	Open               bool
+	// Authenticated reports whether the session's cephx handshake completed
+	// (a session can be open mid-handshake without a valid credential).
+	Authenticated bool
+	// GlobalID is the session's mon-issued global ID: freshly minted for
+	// every new authenticated connection, so it distinguishes a session
+	// established after a service reload from a stale pre-reload entry.
+	GlobalID uint64
 }
 
 // Functions that can be patched for testing.
@@ -117,6 +124,7 @@ var (
 	getServicesFunc                    = database.GetServices
 	deployClientKeyringsLocallyFunc    = deployClientKeyringsLocally
 	distributeClientKeyringsFunc       = distributeClientKeyrings
+	confirmEntitySessionUptakeFunc     = confirmEntitySessionUptake
 	rotateDaemonsFunc                  = RotateDaemons
 	activateAndCheckFunc               = ActivateAndCheck
 	switchServiceAuthenticationFunc    = SwitchServiceAuthentication
@@ -259,7 +267,10 @@ func ResolveTargetKeyType(ctx context.Context, requestedType string) (string, er
 		return ciphers.AuthPreferredCipher, nil
 	}
 
-	return "aes256k", nil
+	// A monmap without cipher fields belongs to a release too old to do
+	// aes256k: guessing that default here would be wrong (the compatibility
+	// check would refuse it anyway), so ask for explicitness instead.
+	return "", fmt.Errorf("could not determine the cluster's preferred cipher: specify --key-type explicitly")
 }
 
 // CheckAuthRotationReadiness verifies prerequisites before rotating CephX keys:
@@ -524,6 +535,50 @@ func PrepareAuthRotation(ctx context.Context, targetKeyType string) error {
 	return nil
 }
 
+// authHealthPollTimeout bounds the wait for an AUTH_INSECURE_* health check
+// to clear after a cipher config change, and authHealthPollInterval paces the
+// polls. Vars so tests can shrink them.
+var authHealthPollTimeout = 2 * time.Minute
+var authHealthPollInterval = 2 * time.Second
+
+// waitForAuthHealthClear polls the AUTH_INSECURE_* health warnings until
+// cleared reports the condition resolved or the deadline passes.
+//
+// AuthMonitor only recomputes these checks in check_health(), which runs on
+// the leader's tick (mon_tick_interval, 5s by default) or when the
+// AuthMonitor itself proposes an auth change. A 'mon set'/'config set' cipher
+// change goes through the config/monmap monitors and does NOT trigger that
+// recompute, so a one-shot health read right after the change can see the
+// stale warning and fail the stage spuriously.
+func waitForAuthHealthClear(ctx context.Context, cleared func(AuthHealthWarnings) bool) error {
+	deadline := time.Now().Add(authHealthPollTimeout)
+	var lastObservation string
+	for {
+		hw, err := getAuthHealthWarningsFunc(ctx)
+		switch {
+		case err != nil:
+			if ctx.Err() != nil {
+				return fmt.Errorf("context ended while waiting for the auth health check to clear: %w", ctx.Err())
+			}
+			// Transient read errors (mon election blips) are retried.
+			lastObservation = fmt.Sprintf("health query failed: %v", err)
+		case cleared(hw):
+			return nil
+		default:
+			lastObservation = "warning still reported"
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %s: %s", authHealthPollTimeout, lastObservation)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("context ended while waiting for the auth health check to clear: %w", ctx.Err())
+		case <-time.After(authHealthPollInterval):
+		}
+	}
+}
+
 // This function executes upstream step 5 by setting auth_service_cipher to the requested
 // key type after daemon rotation succeeds. For secure migration, it verifies that
 // AUTH_INSECURE_SERVICE_TICKETS clears.
@@ -550,12 +605,11 @@ func SwitchServiceAuthentication(ctx context.Context, targetKeyType string) erro
 
 	// For secure cipher migration (aes256k), verify AUTH_INSECURE_SERVICE_TICKETS clears.
 	if targetKeyType == "aes256k" {
-		hw, err := getAuthHealthWarningsFunc(ctx)
+		err = waitForAuthHealthClear(ctx, func(hw AuthHealthWarnings) bool {
+			return !hw.InsecureServiceTickets
+		})
 		if err != nil {
-			return fmt.Errorf("failed to check health warnings after switching service cipher: %w", err)
-		}
-		if hw.InsecureServiceTickets {
-			return fmt.Errorf("AUTH_INSECURE_SERVICE_TICKETS warning remains active after switching service cipher to %q", targetKeyType)
+			return fmt.Errorf("AUTH_INSECURE_SERVICE_TICKETS warning remains active after switching service cipher to %q: %w", targetKeyType, err)
 		}
 	}
 
@@ -575,13 +629,11 @@ func PreventNewInsecureKeys(ctx context.Context, targetKeyType string) error {
 		return fmt.Errorf("failed to disable insecure key creation: %w", err)
 	}
 
-	hw, err := getAuthHealthWarningsFunc(ctx)
+	err = waitForAuthHealthClear(ctx, func(hw AuthHealthWarnings) bool {
+		return !hw.InsecureKeysCreatable
+	})
 	if err != nil {
-		return fmt.Errorf("failed to check health warnings after setting mon_auth_allow_insecure_key: %w", err)
-	}
-
-	if hw.InsecureKeysCreatable {
-		return fmt.Errorf("AUTH_INSECURE_KEYS_CREATABLE warning remains active after disabling insecure key creation")
+		return fmt.Errorf("AUTH_INSECURE_KEYS_CREATABLE warning remains active after disabling insecure key creation: %w", err)
 	}
 
 	return nil
@@ -1029,8 +1081,74 @@ func localMemberRunsService(ctx context.Context, s interfaces.StateInterface, me
 	return runs
 }
 
+// sessionUptakeTimeout bounds how long activation waits for the reloaded
+// consumer's new authenticated monitor session to appear, and
+// sessionUptakePollInterval paces the polls. Vars so tests can shrink them.
+var sessionUptakeTimeout = 90 * time.Second
+var sessionUptakePollInterval = 2 * time.Second
+
+// entitySessionGlobalIDs returns the global IDs of the entity's currently
+// open monitor sessions: the identity set that a post-reload uptake
+// confirmation must NOT match, so neither the consumer's own stale session
+// (its entry can linger briefly after the process exits) nor other members'
+// ongoing sessions for a shared credential can satisfy the check.
+func entitySessionGlobalIDs(ctx context.Context, entity string) (map[uint64]bool, error) {
+	entity = NormalizeClientName(entity)
+	sessions, err := getClientSessionsFunc(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := map[uint64]bool{}
+	for _, sess := range sessions {
+		if NormalizeClientName(sess.EntityName) == entity && sess.Open {
+			ids[sess.GlobalID] = true
+		}
+	}
+	return ids, nil
+}
+
+// confirmEntitySessionUptake establishes that the reloaded consumer actually
+// loaded and authenticated with its credential — the readiness signal that a
+// mere service-active check cannot provide: it polls the monitor session list
+// until a session for the entity appears that is open, has completed the
+// cephx handshake, and carries a global ID minted after the pre-reload
+// snapshot. Activation runs after the commit retired the old key, so a fresh
+// authenticated session can only have been established with the new
+// credential. Transient session-list errors (mon election blips) are retried
+// until the deadline.
+func confirmEntitySessionUptake(ctx context.Context, entity string, preReloadSessionIDs map[uint64]bool) error {
+	entity = NormalizeClientName(entity)
+	deadline := time.Now().Add(sessionUptakeTimeout)
+	var lastObservation string
+	for {
+		sessions, err := getClientSessionsFunc(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("context ended while waiting for the %s consumer to authenticate: %w", entity, ctx.Err())
+			}
+			lastObservation = fmt.Sprintf("session query failed: %v", err)
+		} else {
+			for _, sess := range sessions {
+				if NormalizeClientName(sess.EntityName) == entity && sess.Open && sess.Authenticated && !preReloadSessionIDs[sess.GlobalID] {
+					return nil
+				}
+			}
+			lastObservation = fmt.Sprintf("no newly authenticated %s session (only stale or foreign sessions seen)", entity)
+		}
+
+		if time.Now().After(deadline) {
+			return fmt.Errorf("consumer of %s did not establish an authenticated session after the reload: %s", entity, lastObservation)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("context ended while waiting for the %s consumer to authenticate: %w", entity, ctx.Err())
+		case <-time.After(sessionUptakePollInterval):
+		}
+	}
+}
+
 // deployClientKeyringsLocally writes client keyrings to this member's local
-// consumer paths, restarting the associated service when activate is set.
+// consumer paths, reloading the associated service only when activate is set.
 // Entities this member does not consume are skipped, so a foreign entity's
 // keyring never replaces the local one (e.g. node B's NFS identity must not
 // overwrite node A's ganesha keyring). Returns whether the entity was
@@ -1064,21 +1182,37 @@ func deployClientKeyringsLocally(ctx context.Context, s interfaces.StateInterfac
 	}
 
 	if activate && service != "" {
+		// Snapshot the entity's current sessions before the reload: the
+		// uptake check below must match a session established BY the reloaded
+		// daemon, not the dead one's lingering entry (or another member's
+		// session for a shared credential). Failing closed here is cheap: a
+		// broken session query fails the post-reload poll anyway.
+		preReloadSessionIDs, err := entitySessionGlobalIDs(ctx, entity)
+		if err != nil {
+			return false, fmt.Errorf("failed to snapshot %s sessions before reloading %s: %w", entity, service, err)
+		}
+
 		// A live daemon holds the old secret in memory: it must reload so it
-		// picks up the keyring carrying the pending key, or it loses access
-		// when the commit retires the old key. A failed reload therefore
-		// fails the deployment, and the caller must not commit.
-		err := snapRestartFunc(service, true)
+		// picks up the staged keyring, or it loses access once its ticket
+		// expires. A failed reload therefore fails the deployment.
+		err = snapRestartFunc(service, true)
 		if err != nil {
 			return false, fmt.Errorf("failed to reload service %s after deploying the %s keyring: %w", service, entity, err)
 		}
 
-		// Verify the consumer actually came back up: a daemon (re)loads its
-		// keyring file at startup, so a service that is active after the
-		// reload is a consumer holding the new credential. An inactive one
-		// proves nothing about uptake and must fail the deployment.
+		// A daemon (re)loads its keyring at startup, so the service must at
+		// least be running after the reload; an inactive one proves nothing
+		// about uptake and must fail the deployment.
 		if err := snapCheckActiveFunc(service); err != nil {
 			return false, fmt.Errorf("service %s is not running after reload; consumer of %s has not loaded the new credential: %w", service, entity, err)
+		}
+
+		// Process activity alone does not prove credential uptake: confirm
+		// the daemon actually authenticated by requiring a fresh (post-
+		// reload) authenticated monitor session for the entity.
+		err = confirmEntitySessionUptakeFunc(ctx, entity, preReloadSessionIDs)
+		if err != nil {
+			return false, fmt.Errorf("service %s reloaded but credential uptake for %s could not be established: %w", service, entity, err)
 		}
 	}
 
@@ -1086,11 +1220,12 @@ func deployClientKeyringsLocally(ctx context.Context, s interfaces.StateInterfac
 }
 
 // DeployClientKeyrings writes the given client keyrings to this member's local
-// consumer paths (exported for the per-member client deployment endpoint).
+// consumer paths (exported for the per-member client deployment endpoint) and
+// reloads the associated services only for entities listed in activate.
 // Entities this member does not consume are skipped. Returns the entities
 // deployed.
-func DeployClientKeyrings(ctx context.Context, s interfaces.StateInterface, localMember string, pending map[string]string, finalize map[string]string) ([]string, error) {
-	entities := make([]string, 0, len(pending)+len(finalize))
+func DeployClientKeyrings(ctx context.Context, s interfaces.StateInterface, localMember string, pending map[string]string, finalize map[string]string, activate []string) ([]string, error) {
+	entities := make([]string, 0, len(pending)+len(finalize)+len(activate))
 	seen := map[string]bool{}
 	for entity := range pending {
 		if !seen[entity] {
@@ -1104,11 +1239,17 @@ func DeployClientKeyrings(ctx context.Context, s interfaces.StateInterface, loca
 			seen[entity] = true
 		}
 	}
+	for _, entity := range activate {
+		if !seen[entity] {
+			entities = append(entities, entity)
+			seen[entity] = true
+		}
+	}
 	slices.Sort(entities)
 
 	deployed := []string{}
 	for _, entity := range entities {
-		ok, err := deployClientKeyringsLocally(ctx, s, localMember, entity, pending[entity], finalize[entity], pending[entity] != "")
+		ok, err := deployClientKeyringsLocally(ctx, s, localMember, entity, pending[entity], finalize[entity], slices.Contains(activate, entity))
 		if err != nil {
 			return deployed, err
 		}
@@ -1123,8 +1264,10 @@ func DeployClientKeyrings(ctx context.Context, s interfaces.StateInterface, loca
 // distributeClientKeyrings deploys a client keyring to every consumer member:
 // remote members through the per-member client deployment endpoint (members
 // that do not consume the entity skip it), and the coordinator itself through
-// the local deploy path. Returns the members that confirmed deployment of the
-// entity.
+// the local deploy path. When activate is set the associated services are
+// asked to reload; keyring content and activation travel as separate request
+// fields so a staging round never activates. Returns the members that
+// confirmed deployment of the entity.
 func distributeClientKeyrings(ctx context.Context, s interfaces.StateInterface, localMember string, entity string, pendingSecret string, finalKeyring string, activate bool) (map[string]bool, error) {
 	confirmed := map[string]bool{}
 
@@ -1135,6 +1278,9 @@ func distributeClientKeyrings(ctx context.Context, s interfaces.StateInterface, 
 		}
 		if finalKeyring != "" {
 			req.Finalize = map[string]string{entity: finalKeyring}
+		}
+		if activate {
+			req.Activate = []string{entity}
 		}
 
 		deployedBy, err := sendClientDeployFunc(ctx, s.ClusterState(), req)
@@ -1188,12 +1334,49 @@ func InspectClientSessionAdvisories(ctx context.Context, targetKeyType string) (
 	return advisories, nil
 }
 
-// RotateSingleClientKey issues a pending key alongside the old key, deploys the
-// pending keyring to EVERY consumer of the credential — remote consumer members
-// through the per-member client deployment endpoint, the coordinator itself
-// through its local consumer paths — and only commits the pending key once
-// every consumer confirmed deployment, so the commit never retires a key that
-// consumers are still using.
+// pendingKeyAlreadyPromoted reports whether the entity's pending key was
+// already promoted to the active position without an explicit commit: Ceph
+// promotes a pending key the first time a client authenticates with it
+// (verified on Ubuntu Ceph 20.2.4), so a staged consumer that re-authenticated
+// — e.g. an unrelated service restart between staging and the commit — leaves
+// no pending key to commit. The auth dump decides: no pending key with the
+// active key already at the target cipher means promotion happened.
+func pendingKeyAlreadyPromoted(ctx context.Context, entity string, targetKeyType string) (bool, error) {
+	entries, err := dumpAuthKeysFunc(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to check promotion state for %s: %w", entity, err)
+	}
+	for _, entry := range entries {
+		if entry.EntityName != entity {
+			continue
+		}
+		if entry.PendingKeyType != "" && entry.PendingKeyType != "none" {
+			return false, nil
+		}
+		return entry.KeyType == targetKeyType, nil
+	}
+	return false, fmt.Errorf("failed to check promotion state for %s: entity not found in auth dump", entity)
+}
+
+// RotateSingleClientKey rotates a client credential in three strictly ordered
+// rounds: stage the pending keyring on EVERY consumer of the credential
+// (remote consumer members through the per-member client deployment endpoint,
+// the coordinator itself through its local consumer paths) WITHOUT restarting
+// anything, then commit the pending key, then activate every consumer.
+//
+// The ordering exists because of first-use promotion: Ceph promotes a pending
+// key the moment any client authenticates with it (verified on Ubuntu Ceph
+// 20.2.4), retiring the old key on the spot — withholding the explicit commit
+// does NOT preserve the old credential. Activating consumers as their keyring
+// is deployed would let the first activated consumer promote the key while
+// later consumers still hold the old one, leaving them with a revoked
+// credential if a later deployment then fails. Staging everything before any
+// activation keeps the failure modes safe:
+//   - staging failure: nothing restarted, nothing committed; the old key is
+//     still the only one in use and every consumer keeps working on it;
+//   - activation failure on a later consumer: the commit already retired the
+//     old key, but that consumer's keyring was staged in the first round, so
+//     it loads the new credential on its next successful service start.
 func RotateSingleClientKey(ctx context.Context, s interfaces.StateInterface, clientName string, targetKeyType string) error {
 	norm := NormalizeClientName(clientName)
 	localMember := ""
@@ -1228,16 +1411,18 @@ func RotateSingleClientKey(ctx context.Context, s interfaces.StateInterface, cli
 		return fmt.Errorf("failed to determine consumers of %s: %w", norm, err)
 	}
 
-	// 3. Deploy the pending keyring to every consumer BEFORE committing.
+	// 3. Stage the pending keyring on every consumer WITHOUT activating.
 	//    The deployed file carries the PENDING key as the active key:
 	//    get-or-create-pending's raw plaintext output must never be written,
 	//    because KeyRing::decode has no notion of a pending key and rejects
-	//    the file with malformed_input. A deployment failure is fatal: the
-	//    commit below retires the old key, and a consumer left on it would be
-	//    unable to re-authenticate.
-	confirmed, err := distributeClientKeyringsFunc(ctx, s, localMember, norm, pendingKey, "", true)
+	//    the file with malformed_input. No service is reloaded in this round:
+	//    a consumer that loaded the pending key now would promote it (first-
+	//    use promotion) while other consumers still hold the old key. A
+	//    staging failure therefore aborts safely before anything is committed
+	//    or activated, with the old key still in use everywhere.
+	confirmed, err := distributeClientKeyringsFunc(ctx, s, localMember, norm, pendingKey, "", false)
 	if err != nil {
-		return fmt.Errorf("failed to deploy pending keyring for %s: %w", norm, err)
+		return fmt.Errorf("failed to stage pending keyring for %s: %w", norm, err)
 	}
 	for _, member := range consumers {
 		if !confirmed[member] {
@@ -1245,14 +1430,42 @@ func RotateSingleClientKey(ctx context.Context, s interfaces.StateInterface, cli
 		}
 	}
 
-	// 4. Commit pending key into active position, retiring the old key. Safe:
-	//    every consumer now holds the pending keyring.
-	err = commitPendingKeyFunc(ctx, norm)
+	// 4. Commit the pending key into the active position, retiring the old
+	//    key. Safe: every consumer holds the pending keyring. A staged
+	//    consumer may already have promoted the key through first-use
+	//    promotion (e.g. an unrelated service restart during staging); the
+	//    explicit commit is skipped then.
+	promoted, err := pendingKeyAlreadyPromoted(ctx, norm, targetKeyType)
 	if err != nil {
-		return fmt.Errorf("failed to commit pending key for %s: %w", norm, err)
+		return err
+	}
+	if promoted {
+		logger.Infof("pending key for %s already promoted by first-use authentication; skipping explicit commit", norm)
+	} else {
+		err = commitPendingKeyFunc(ctx, norm)
+		if err != nil {
+			return fmt.Errorf("failed to commit pending key for %s: %w", norm, err)
+		}
 	}
 
-	// 5. Finalize the on-disk keyrings on every consumer with the canonical
+	// 5. Activate every consumer: a live daemon holds the old secret in
+	//    memory and loses access when its ticket expires, so it must reload
+	//    to pick up the staged keyring. Every consumer confirmed staging in
+	//    step 3, so a consumer that fails to reload here still holds the new
+	//    keyring on disk and recovers on its next successful service start —
+	//    but the reload failure must still surface, or the run would report
+	//    success over a consumer about to lose access.
+	confirmed, err = distributeClientKeyringsFunc(ctx, s, localMember, norm, "", "", true)
+	if err != nil {
+		return fmt.Errorf("failed to activate rotated credential for %s (the new keyring is already staged and the key committed; affected consumers recover on their next successful service start): %w", norm, err)
+	}
+	for _, member := range consumers {
+		if !confirmed[member] {
+			return fmt.Errorf("consumer member %s did not activate the rotated credential for %s; the new keyring is already staged there, and it loads on the next successful service start", member, norm)
+		}
+	}
+
+	// 6. Finalize the on-disk keyrings on every consumer with the canonical
 	//    'auth get' output (the committed pending key is now the active key),
 	//    so the files also carry the entity caps and match the auth DB state.
 	committedKeyring, err := getEntityKeyringFunc(ctx, norm)
@@ -1465,12 +1678,11 @@ func DisallowInsecureLegacyCiphers(ctx context.Context, targetKeyType string) er
 	}
 
 	// Verify AUTH_INSECURE_KEYS_ALLOWED clears.
-	hw, err = getAuthHealthWarningsFunc(ctx)
+	err = waitForAuthHealthClear(ctx, func(hw AuthHealthWarnings) bool {
+		return !hw.InsecureKeysAllowed
+	})
 	if err != nil {
-		return fmt.Errorf("failed to check health warnings after disallowing insecure ciphers: %w", err)
-	}
-	if hw.InsecureKeysAllowed {
-		return fmt.Errorf("AUTH_INSECURE_KEYS_ALLOWED warning remains active after restricting allowed ciphers")
+		return fmt.Errorf("AUTH_INSECURE_KEYS_ALLOWED warning remains active after restricting allowed ciphers: %w", err)
 	}
 
 	return nil
@@ -1961,6 +2173,18 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 		}
 	}
 
+	// A fresh full rotation must name its target cipher: it restarts every
+	// daemon and re-keys every credential, and without --key-type the target
+	// would silently resolve to auth_preferred_cipher — still aes on a
+	// cluster that never migrated — reporting success on a disruptive
+	// rotation that does not advance the aes256k migration (CVE-2025-30156).
+	// A resume keeps the empty --key-type exemption and inherits the record's
+	// target below; --client rotations keep the preferred-cipher default.
+	if clientName == "" && !resuming && targetKeyType == "" {
+		releaseLock()
+		return nil, fmt.Errorf("--key-type is required for a full rotation: specify the cipher to rotate all keys to (e.g. --key-type aes256k to migrate to the aes256k cipher and address CVE-2025-30156)")
+	}
+
 	// Resolve target key type
 	resolvedKeyType, err := resolveRotationTargetKeyType(ctx, resuming, recordTarget, targetKeyType)
 	if err != nil {
@@ -1979,6 +2203,24 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 		if err != nil {
 			releaseLock()
 			return nil, err
+		}
+
+		// Single-client rotations skip the pipeline's readiness stage, but
+		// the upgrade prerequisite is the same and must be enforced, not
+		// left to operators: a daemon binary that predates aes256k support
+		// (e.g. mid rolling upgrade, where members refresh one at a time)
+		// can no longer authenticate once the credential it consumes is
+		// rotated, so refuse before any key is minted. A resume with an
+		// empty --key-type leaves the target unresolved by design; check
+		// the record's target then.
+		checkType := resolvedKeyType
+		if checkType == "" {
+			checkType = recordTarget
+		}
+		err = checkCipherCompatibilityFunc(ctx, checkType)
+		if err != nil {
+			releaseLock()
+			return nil, fmt.Errorf("cipher compatibility check failed: %w", err)
 		}
 	}
 
@@ -2993,6 +3235,8 @@ func parseClientSessions(output string) []ClientSessionInfo {
 			ConFeaturesRelease: release,
 			RemoteHost:         remoteHost,
 			Open:               open,
+			Authenticated:      s.Get("authenticated").Bool(),
+			GlobalID:           s.Get("global_id").Uint(),
 		})
 	}
 

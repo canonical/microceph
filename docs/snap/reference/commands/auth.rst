@@ -6,6 +6,10 @@
 
 Manage MicroCeph CephX authentication keys
 
+See :ref:`Rotate CephX authentication keys <rotate-auth-keys>` for the
+operational guide: which services restart, how to hand replacement keys to
+external consumers, and how to recover from an incomplete rotation.
+
 Usage:
 
 .. code-block:: none
@@ -36,9 +40,21 @@ Global options:
 
 The command rotates the keys of all entities the cluster manages (monitors,
 managers, OSDs, metadata servers, gateways and managed client credentials) to
-the target key type, which defaults to the cluster's
-``auth_preferred_cipher`` setting. The rotation runs in the background on the
-daemon and the command tracks its progress and reports the final outcome.
+the target key type. A full rotation requires ``--key-type``: without it the
+target would resolve to the cluster's ``auth_preferred_cipher`` setting —
+still ``aes`` on a cluster that never migrated — and the rotation would
+report success without changing ciphers or addressing CVE-2025-30156. Only
+``--client`` rotations and resumed rotations may omit ``--key-type``. The
+rotation runs in the background on the daemon and the command tracks its
+progress and reports the final outcome.
+
+Rotating to ``aes256k`` requires every Ceph daemon in the cluster to run a
+release with aes256k support (19.2.6, 20.2.4 or newer): complete a rolling
+upgrade of all members before rotating keys. This prerequisite is enforced —
+in the readiness stage of a full rotation, and before any key is changed for
+a ``--client`` rotation — and the command refuses while any daemon runs an
+older release, since such a daemon can no longer authenticate once the
+credential it consumes is rotated.
 
 The rotation will be paused when a blocker is encountered, for example by
 credentials unknown to the snap, incompatible client sessions or a pending
@@ -68,7 +84,7 @@ Flags:
 
    --abort             Clear an incomplete rotation record so new rotations are accepted again (does not undo keys that were already rotated)
    --client string     Rotate and distribute only the specified client key (--client client.admin runs the protected admin rotation, which the full run does not do automatically)
-   --key-type string   Key type/cipher to rotate keys to (defaults to auth_preferred_cipher)
+   --key-type string   Key type/cipher to rotate keys to (required for a full rotation; optional for --client and resumed rotations, where it defaults to auth_preferred_cipher or the record's target)
 
 
 ``auth status``

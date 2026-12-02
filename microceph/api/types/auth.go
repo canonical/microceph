@@ -45,15 +45,26 @@ type MemberAuthRotateRequest struct {
 }
 
 // MemberClientRotateRequest is the per-member client keyring deployment request:
-// the coordinator sends pending keyrings to consumer members before committing a
-// client credential rotation, and committed keyrings afterwards for finalization.
+// the coordinator stages pending keyrings on consumer members, commits the
+// client credential rotation once every consumer confirmed staging, and only
+// then activates the consumers (service reload) so live daemons load the new
+// key. Committed keyrings are sent last for finalization.
 // Members that do not consume a given entity skip it.
 type MemberClientRotateRequest struct {
 	// PendingKeys maps client entity names to the pending secret each member
-	// must render into a loadable keyring, write to its local consumer paths,
-	// and activate by restarting the associated service. Sent before the
-	// coordinator commits the rotation.
+	// must render into a loadable keyring and write to its local consumer
+	// paths WITHOUT restarting the associated service. Staging must not
+	// activate: Ceph promotes a pending key the first time a client
+	// authenticates with it (verified on Ubuntu Ceph 20.2.4), so a consumer
+	// that reloads before the remaining consumers are staged would promote
+	// the key and retire the old one while they still hold it. Sent before
+	// the coordinator commits the rotation.
 	PendingKeys map[string]string `json:"pending_keys,omitempty" yaml:"pending_keys,omitempty"`
+	// Activate lists client entities whose associated service must reload
+	// now (the staged keyring is already in place). Sent only after every
+	// consumer confirmed staging and the coordinator committed the pending
+	// key, so no member is left running on a retired credential.
+	Activate []string `json:"activate,omitempty" yaml:"activate,omitempty"`
 	// Finalize maps client entity names to the committed keyring content
 	// written after the coordinator committed the rotation (no restart: the
 	// service already authenticated with the pending key).

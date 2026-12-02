@@ -83,6 +83,12 @@ want) so new rotations are accepted again. A rotation that is actually
 running cannot be aborted. Note that aborting does not undo keys that were
 already rotated.
 
+A full rotation must name its target with --key-type (e.g. --key-type
+aes256k to address CVE-2025-30156): without it the target would resolve to
+auth_preferred_cipher, which is still aes on a cluster that never migrated,
+and the rotation would report success without changing ciphers. Only a
+resumed or --client rotation may omit --key-type.
+
 Exits with status 3 when rotation is blocked (e.g. unmanaged credentials,
 incompatible client sessions, or a pending admin rotation); a re-run with
 the same key type resumes.`,
@@ -101,7 +107,7 @@ the same key type resumes.`,
 		return nil
 	}
 
-	cmd.Flags().StringVar(&c.flagKeyType, "key-type", "", "Key type/cipher to rotate keys to (defaults to auth_preferred_cipher)")
+	cmd.Flags().StringVar(&c.flagKeyType, "key-type", "", "Key type/cipher to rotate keys to (required for a full rotation; optional for --client and resumed rotations, where it defaults to auth_preferred_cipher or the record's target)")
 	cmd.Flags().StringVar(&c.flagClient, "client", "", "Rotate and distribute only the specified client key (--client client.admin runs the protected admin rotation, which the full run does not do automatically)")
 	cmd.Flags().BoolVar(&c.flagAbort, "abort", false, "Clear an incomplete rotation record so new rotations are accepted again (does not undo keys that were already rotated)")
 

@@ -346,13 +346,14 @@ func TestResolveTargetKeyType(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "aes", resolved)
 
-	// Default fallback if preferred cipher is empty
+	// A monmap without cipher fields (a release too old for aes256k): the
+	// default must be explicit, not a hard-coded guess at aes256k.
 	getMonCiphersFunc = func(ctx context.Context) (MonCiphers, error) {
 		return MonCiphers{}, nil
 	}
-	resolved, err = ResolveTargetKeyType(context.Background(), "")
-	require.NoError(t, err)
-	assert.Equal(t, "aes256k", resolved)
+	_, err = ResolveTargetKeyType(context.Background(), "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "specify --key-type")
 }
 
 func TestCheckAuthRotationReadiness(t *testing.T) {
@@ -1137,11 +1138,19 @@ func TestSwitchServiceAuthentication(t *testing.T) {
 	origGetCiphers := getMonCiphersFunc
 	origSetService := setMonServiceCipherFunc
 	origHealth := getAuthHealthWarningsFunc
+	origPollTimeout := authHealthPollTimeout
+	origPollInterval := authHealthPollInterval
 	defer func() {
 		getMonCiphersFunc = origGetCiphers
 		setMonServiceCipherFunc = origSetService
 		getAuthHealthWarningsFunc = origHealth
+		authHealthPollTimeout = origPollTimeout
+		authHealthPollInterval = origPollInterval
 	}()
+	// The health warning is only recomputed on the AuthMonitor's tick; keep
+	// the poll budget tiny for the failure and stale-read cases below.
+	authHealthPollTimeout = 200 * time.Millisecond
+	authHealthPollInterval = time.Millisecond
 
 	currentCiphers := MonCiphers{
 		AuthServiceCipher: "aes",
@@ -1171,7 +1180,7 @@ func TestSwitchServiceAuthentication(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, setCalls)
 
-	// 3. Health check warning remains active
+	// 3. Health check warning remains active (poll exhausts its budget)
 	currentCiphers.AuthServiceCipher = "aes"
 	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
 		return AuthHealthWarnings{InsecureServiceTickets: true}, nil
@@ -1179,15 +1188,35 @@ func TestSwitchServiceAuthentication(t *testing.T) {
 	err = SwitchServiceAuthentication(context.Background(), "aes256k")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "AUTH_INSECURE_SERVICE_TICKETS warning remains active")
+
+	// 4. Stale read right after the change: the warning is still reported on
+	//    the first polls (AuthMonitor recomputes it on its tick, not at
+	//    'mon set' time) and clears afterwards — the stage must wait for the
+	//    recompute rather than failing on the stale read.
+	currentCiphers.AuthServiceCipher = "aes"
+	healthCalls := 0
+	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
+		healthCalls++
+		return AuthHealthWarnings{InsecureServiceTickets: healthCalls < 3}, nil
+	}
+	err = SwitchServiceAuthentication(context.Background(), "aes256k")
+	require.NoError(t, err)
+	assert.Equal(t, 3, healthCalls)
 }
 
 func TestPreventNewInsecureKeys(t *testing.T) {
 	origSetInsecure := setMonAllowInsecureKeyFunc
 	origHealth := getAuthHealthWarningsFunc
+	origPollTimeout := authHealthPollTimeout
+	origPollInterval := authHealthPollInterval
 	defer func() {
 		setMonAllowInsecureKeyFunc = origSetInsecure
 		getAuthHealthWarningsFunc = origHealth
+		authHealthPollTimeout = origPollTimeout
+		authHealthPollInterval = origPollInterval
 	}()
+	authHealthPollTimeout = 200 * time.Millisecond
+	authHealthPollInterval = time.Millisecond
 
 	setCalls := 0
 	setMonAllowInsecureKeyFunc = func(ctx context.Context, allow bool) error {
@@ -1209,13 +1238,24 @@ func TestPreventNewInsecureKeys(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, setCalls) // No additional calls
 
-	// 3. Health check remains active
+	// 3. Health check remains active (poll exhausts its budget)
 	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
 		return AuthHealthWarnings{InsecureKeysCreatable: true}, nil
 	}
 	err = PreventNewInsecureKeys(context.Background(), "aes256k")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "AUTH_INSECURE_KEYS_CREATABLE warning remains active")
+
+	// 4. Stale read right after the config change, clearing on a later poll.
+	setCalls = 0
+	healthCalls := 0
+	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
+		healthCalls++
+		return AuthHealthWarnings{InsecureKeysCreatable: healthCalls < 3}, nil
+	}
+	err = PreventNewInsecureKeys(context.Background(), "aes256k")
+	require.NoError(t, err)
+	assert.Equal(t, 3, healthCalls)
 }
 
 func TestParseKeyringData(t *testing.T) {
@@ -1607,6 +1647,124 @@ func TestInspectClientSessionAdvisories(t *testing.T) {
 	assert.Contains(t, blockers["client.legacy"], "predates aes256k")
 }
 
+func TestConfirmEntitySessionUptake(t *testing.T) {
+	origSessions := getClientSessionsFunc
+	origTimeout := sessionUptakeTimeout
+	origInterval := sessionUptakePollInterval
+	defer func() {
+		getClientSessionsFunc = origSessions
+		sessionUptakeTimeout = origTimeout
+		sessionUptakePollInterval = origInterval
+	}()
+	sessionUptakeTimeout = 300 * time.Millisecond
+	sessionUptakePollInterval = time.Millisecond
+
+	entity := "client.radosgw.gateway"
+	preReload := map[uint64]bool{4100: true}
+
+	// 1. A freshly authenticated session (new global ID) confirms
+	//    immediately; the stale pre-reload entry alongside it does not.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100},
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4101},
+		}, nil
+	}
+	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload))
+
+	// 2. Only stale or foreign sessions: never confirms.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100},
+			{EntityName: "client.other", Open: true, Authenticated: true, GlobalID: 4200},
+		}, nil
+	}
+	err := confirmEntitySessionUptake(context.Background(), entity, preReload)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "did not establish an authenticated session")
+
+	// 3. A session that has not completed the cephx handshake
+	//    (authenticated=false) proves nothing about credential validity.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: entity, Open: true, Authenticated: false, GlobalID: 4101},
+		}, nil
+	}
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload)
+	require.Error(t, err)
+
+	// 4. A closed session does not count either.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: entity, Open: false, Authenticated: true, GlobalID: 4101},
+		}, nil
+	}
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload)
+	require.Error(t, err)
+
+	// 5. Daemon boot lag: the new session appearing after a few polls still
+	//    confirms.
+	calls := 0
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		calls++
+		if calls < 3 {
+			return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100}}, nil
+		}
+		return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4102}}, nil
+	}
+	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload))
+	assert.Equal(t, 3, calls)
+
+	// 6. Transient query errors (mon election blips) are retried.
+	calls = 0
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		calls++
+		if calls < 2 {
+			return nil, fmt.Errorf("mon is electing")
+		}
+		return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4103}}, nil
+	}
+	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload))
+
+	// 7. Persistent query errors surface the last observation after the
+	//    deadline.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return nil, fmt.Errorf("all mons unreachable")
+	}
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "session query failed")
+}
+
+func TestEntitySessionGlobalIDs(t *testing.T) {
+	origSessions := getClientSessionsFunc
+	defer func() { getClientSessionsFunc = origSessions }()
+
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: "client.radosgw.gateway", Open: true, GlobalID: 4100},
+			{EntityName: "client.radosgw.gateway", Open: false, GlobalID: 4090}, // closed: excluded
+			{EntityName: "client.other", Open: true, GlobalID: 4200},            // other entity: excluded
+			{EntityName: "client.radosgw.gateway", Open: true, GlobalID: 4101},
+		}, nil
+	}
+
+	ids, err := entitySessionGlobalIDs(context.Background(), "client.radosgw.gateway")
+	require.NoError(t, err)
+	assert.Equal(t, map[uint64]bool{4100: true, 4101: true}, ids)
+
+	// The entity name is normalized before matching.
+	ids, err = entitySessionGlobalIDs(context.Background(), "radosgw.gateway")
+	require.NoError(t, err)
+	assert.Equal(t, map[uint64]bool{4100: true, 4101: true}, ids)
+
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return nil, fmt.Errorf("mon unreachable")
+	}
+	_, err = entitySessionGlobalIDs(context.Background(), "client.radosgw.gateway")
+	require.Error(t, err)
+}
+
 func TestRotateSingleClientKey(t *testing.T) {
 	// Sandbox the snap paths: getClientKeyringPaths derives both the data and conf
 	// locations from the environment, and without them the write path would land
@@ -1623,6 +1781,9 @@ func TestRotateSingleClientKey(t *testing.T) {
 	origCheckActive := snapCheckActiveFunc
 	origDumpKeys := dumpAuthKeysFunc
 	origClear := clearPendingKeyFunc
+	origSessions := getClientSessionsFunc
+	origUptakeTimeout := sessionUptakeTimeout
+	origUptakeInterval := sessionUptakePollInterval
 	defer func() {
 		inspectClientSessionAdvisoriesFunc = origInspect
 		getOrCreatePendingKeyFunc = origPending
@@ -1632,6 +1793,9 @@ func TestRotateSingleClientKey(t *testing.T) {
 		snapCheckActiveFunc = origCheckActive
 		dumpAuthKeysFunc = origDumpKeys
 		clearPendingKeyFunc = origClear
+		getClientSessionsFunc = origSessions
+		sessionUptakeTimeout = origUptakeTimeout
+		sessionUptakePollInterval = origUptakeInterval
 	}()
 
 	// Valid base64 secrets, as a real keyring must carry for ceph-authtool or a
@@ -1690,12 +1854,22 @@ func TestRotateSingleClientKey(t *testing.T) {
 	restarts := 0
 	restartTimeContent := ""
 	restartTimeReadErr := error(nil)
+	// The monitor session list backs the post-reload uptake confirmation:
+	// each successful reload mints a fresh global ID, so the pre-reload
+	// snapshot's ID can never confirm uptake (a lingering stale entry).
+	sessionGlobalID := uint64(4100)
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: "client.radosgw.gateway", Open: true, Authenticated: true, GlobalID: sessionGlobalID},
+		}, nil
+	}
 	snapCheckActiveFunc = func(service string) error {
 		assert.Equal(t, "rgw", service)
 		return nil
 	}
 	snapRestartFunc = func(service string, isReload bool) error {
 		restarts++
+		sessionGlobalID++
 		assert.Equal(t, "rgw", service)
 		// The daemon loads its keyring at this moment: it must already be a
 		// loadable keyring whose active key is the pending key. A file holding
@@ -1862,8 +2036,11 @@ func TestRotateSingleClientKey(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to verify pending key cipher")
 	assert.Equal(t, 0, commitCalls, "commit must not run when verification fails")
 
-	// 8. Service reload failure: the live daemon still holds the old secret,
-	//    so the deployment fails and the commit must not retire the old key.
+	// 8. Service reload failure during ACTIVATION: the reload now runs after
+	//    the commit by design (withholding the commit does not preserve the
+	//    old key — Ceph promotes the pending key on first use), so the
+	//    failure must surface while the staged keyring on disk already holds
+	//    the new key for the consumer's next successful start.
 	pendingCalls = 0
 	clearCalls = 0
 	commitCalls = 0
@@ -1894,22 +2071,54 @@ func TestRotateSingleClientKey(t *testing.T) {
 	}
 	err = RotateSingleClientKey(context.Background(), nil, "radosgw.gateway", "aes256k")
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to activate rotated credential")
 	assert.Contains(t, err.Error(), "failed to reload service rgw")
-	assert.Equal(t, 0, commitCalls, "commit must not run when the consumer did not reload")
+	assert.Equal(t, 1, commitCalls, "activation runs after the commit: withholding it cannot preserve the old key once any consumer used the pending one")
+	// The consumer is not left with a revoked credential: the staged keyring
+	// on disk carries the new key, so the next successful service start
+	// loads it.
+	parsed, err = ParseKeyring(rgwKeyringPath)
+	require.NoError(t, err)
+	assert.Equal(t, newKey, parsed)
 
-	// 9. Uptake check failure: the reload succeeded but the service is not
-	//    running afterwards, so the consumer has not loaded the new
-	//    credential and the commit must not run.
+	// 9. Uptake check failure during activation: the reload succeeded but
+	//    the service is not running afterwards. The commit already happened
+	//    and the staged keyring holds the new key; the error must surface
+	//    because the live daemon still runs on the old secret until a
+	//    successful reload.
 	snapRestartFunc = func(service string, isReload bool) error {
+		sessionGlobalID++
 		return nil
 	}
 	snapCheckActiveFunc = func(service string) error {
 		return fmt.Errorf("rgw service is not active")
 	}
+	commitCalls = 0
 	err = RotateSingleClientKey(context.Background(), nil, "radosgw.gateway", "aes256k")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has not loaded the new credential")
-	assert.Equal(t, 0, commitCalls, "commit must not run when the consumer did not load the credential")
+	assert.Equal(t, 1, commitCalls, "activation runs after the commit: withholding it cannot preserve the old key once any consumer used the pending one")
+
+	// 10. Readiness gate: the service reloads and stays active, but no NEW
+	//     authenticated session appears (e.g. the daemon loaded a keyring
+	//     that cannot authenticate and only its stale session entry
+	//     lingers). A process-activity check alone would confirm the
+	//     deployment; the session uptake check must fail it instead.
+	snapCheckActiveFunc = func(service string) error {
+		return nil
+	}
+	snapRestartFunc = func(service string, isReload bool) error {
+		// No new global ID: the reloaded daemon never authenticates.
+		return nil
+	}
+	sessionUptakeTimeout = 200 * time.Millisecond
+	sessionUptakePollInterval = 5 * time.Millisecond
+	commitCalls = 0
+	err = RotateSingleClientKey(context.Background(), nil, "radosgw.gateway", "aes256k")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "credential uptake")
+	assert.Contains(t, err.Error(), "did not establish an authenticated session")
+	assert.Equal(t, 1, commitCalls, "activation runs after the commit: the staged keyring on disk carries the new key")
 }
 
 func TestRotateManagedClientsPipeline(t *testing.T) {
@@ -2013,11 +2222,17 @@ func TestDisallowInsecureLegacyCiphers(t *testing.T) {
 	origGetCiphers := getMonCiphersFunc
 	origSetAllowed := setMonAllowedCiphersFunc
 	origHealth := getAuthHealthWarningsFunc
+	origPollTimeout := authHealthPollTimeout
+	origPollInterval := authHealthPollInterval
 	defer func() {
 		getMonCiphersFunc = origGetCiphers
 		setMonAllowedCiphersFunc = origSetAllowed
 		getAuthHealthWarningsFunc = origHealth
+		authHealthPollTimeout = origPollTimeout
+		authHealthPollInterval = origPollInterval
 	}()
+	authHealthPollTimeout = 200 * time.Millisecond
+	authHealthPollInterval = time.Millisecond
 
 	// 1. Non-aes256k: no-op
 	err := DisallowInsecureLegacyCiphers(context.Background(), "aes")
@@ -2065,6 +2280,35 @@ func TestDisallowInsecureLegacyCiphers(t *testing.T) {
 	err = DisallowInsecureLegacyCiphers(context.Background(), "aes256k")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"aes256k"}, currentAllowed)
+
+	// 6. Stale read right after restricting the ciphers: the warning clears
+	//    on a later poll (AuthMonitor tick) rather than immediately.
+	healthWarningAllowed = true
+	currentAllowed = []string{"aes", "aes256k"}
+	setMonAllowedCiphersFunc = func(ctx context.Context, ciphers []string) error {
+		currentAllowed = ciphers
+		return nil
+	}
+	healthCalls := 0
+	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
+		healthCalls++
+		// The change itself does not flip the warning; the "tick" lands on
+		// the third poll.
+		return AuthHealthWarnings{InsecureKeysAllowed: healthCalls < 3}, nil
+	}
+	err = DisallowInsecureLegacyCiphers(context.Background(), "aes256k")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"aes256k"}, currentAllowed)
+
+	// 7. Warning never clears: the stage fails after the poll budget.
+	healthWarningAllowed = true
+	currentAllowed = []string{"aes", "aes256k"}
+	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
+		return AuthHealthWarnings{InsecureKeysAllowed: true}, nil
+	}
+	err = DisallowInsecureLegacyCiphers(context.Background(), "aes256k")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "AUTH_INSECURE_KEYS_ALLOWED warning remains active")
 }
 
 func TestBuildAuthStatus(t *testing.T) {
@@ -2146,6 +2390,7 @@ func TestBuildAuthStatus(t *testing.T) {
 func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 	origResolve := resolveTargetKeyTypeFunc
 	origReadiness := checkAuthRotationReadinessFunc
+	origCipherCompat := checkCipherCompatibilityFunc
 	origPrepare := prepareAuthRotationFunc
 	origRotateDaemons := rotateDaemonsFunc
 	origActivate := activateAndCheckFunc
@@ -2158,6 +2403,7 @@ func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 	defer func() {
 		resolveTargetKeyTypeFunc = origResolve
 		checkAuthRotationReadinessFunc = origReadiness
+		checkCipherCompatibilityFunc = origCipherCompat
 		prepareAuthRotationFunc = origPrepare
 		rotateDaemonsFunc = origRotateDaemons
 		activateAndCheckFunc = origActivate
@@ -2179,6 +2425,13 @@ func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 	}
 	resolveTargetKeyTypeFunc = func(ctx context.Context, requestedType string) (string, error) {
 		return "aes256k", nil
+	}
+	// The --client prerequisite gate runs before record init (outside the
+	// pipeline stages); it must not hit the real ceph CLI.
+	cipherGateCalls := []string{}
+	checkCipherCompatibilityFunc = func(ctx context.Context, targetKeyType string) error {
+		cipherGateCalls = append(cipherGateCalls, targetKeyType)
+		return nil
 	}
 	checkAuthRotationReadinessFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string) error {
 		stages = append(stages, "readiness")
@@ -2271,6 +2524,9 @@ func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, singleClientRotated)
 	assert.Equal(t, "completed", rec.State)
+	// The --client path enforces the upgrade prerequisite itself: the gate
+	// ran exactly once, for the single-client run, with the resolved type.
+	assert.Equal(t, []string{"aes256k"}, cipherGateCalls)
 }
 
 func TestExecuteAuthRotationSingleClientValidation(t *testing.T) {
@@ -2278,15 +2534,20 @@ func TestExecuteAuthRotationSingleClientValidation(t *testing.T) {
 	origDump := dumpAuthKeysFunc
 	origRotateAdmin := rotateAdminKeyFunc
 	origRotateSingle := rotateSingleClientKeyFunc
+	origCipherCompat := checkCipherCompatibilityFunc
 	defer func() {
 		resolveTargetKeyTypeFunc = origResolve
 		dumpAuthKeysFunc = origDump
 		rotateAdminKeyFunc = origRotateAdmin
 		rotateSingleClientKeyFunc = origRotateSingle
+		checkCipherCompatibilityFunc = origCipherCompat
 	}()
 
 	resolveTargetKeyTypeFunc = func(ctx context.Context, requestedType string) (string, error) {
 		return "aes256k", nil
+	}
+	checkCipherCompatibilityFunc = func(ctx context.Context, targetKeyType string) error {
+		return nil
 	}
 	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
 		return []AuthKeyEntry{
@@ -2362,6 +2623,150 @@ func TestExecuteAuthRotationSingleClientValidation(t *testing.T) {
 	assert.True(t, singleClientRotated)
 	assert.False(t, adminRotated)
 	assert.Equal(t, "completed", rec.State)
+}
+
+func TestExecuteAuthRotationSingleClientCipherGate(t *testing.T) {
+	origResolve := resolveTargetKeyTypeFunc
+	origDump := dumpAuthKeysFunc
+	origCipherCompat := checkCipherCompatibilityFunc
+	origRotateSingle := rotateSingleClientKeyFunc
+	defer func() {
+		resolveTargetKeyTypeFunc = origResolve
+		dumpAuthKeysFunc = origDump
+		checkCipherCompatibilityFunc = origCipherCompat
+		rotateSingleClientKeyFunc = origRotateSingle
+	}()
+
+	resolveTargetKeyTypeFunc = func(ctx context.Context, requestedType string) (string, error) {
+		return requestedType, nil
+	}
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{
+			{EntityName: "client.radosgw.gateway", EntityType: "client", KeyType: "aes"},
+		}, nil
+	}
+	rotated := false
+	rotateSingleClientKeyFunc = func(ctx context.Context, s interfaces.StateInterface, clientName string, targetKeyType string) error {
+		rotated = true
+		return nil
+	}
+
+	// 1. Mid-upgrade cluster (a daemon binary predates aes256k support):
+	//    refused synchronously, BEFORE any key operation or record init.
+	checkedTypes := []string{}
+	checkCipherCompatibilityFunc = func(ctx context.Context, targetKeyType string) error {
+		checkedTypes = append(checkedTypes, targetKeyType)
+		if targetKeyType == "aes256k" {
+			return fmt.Errorf("osd daemons on release ceph version 19.2.5 (hash) squid (stable) do not support aes256k; upgrade every cluster member before rotating to aes256k")
+		}
+		return nil
+	}
+	rec, err := ExecuteAuthRotation(context.Background(), nil, "aes256k", "client.radosgw.gateway")
+	require.Error(t, err)
+	assert.Nil(t, rec)
+	assert.Contains(t, err.Error(), "cipher compatibility")
+	assert.Contains(t, err.Error(), "19.2.5")
+	assert.False(t, rotated, "no key may be minted when the upgrade prerequisite is unmet")
+
+	// 2. aes rotations stay ungated: the gate runs but no-ops for aes.
+	rec, err = ExecuteAuthRotation(context.Background(), nil, "aes", "client.radosgw.gateway")
+	require.NoError(t, err)
+	assert.True(t, rotated)
+	assert.Equal(t, "completed", rec.State)
+	assert.Equal(t, []string{"aes256k", "aes"}, checkedTypes)
+
+	// 3. Resume with an empty --key-type: the gate must check the record's
+	//    target, not the (deliberately unresolved) empty request.
+	db := newAuthRotationSQLiteDB(t)
+	err = (&sqliteTxAdapter{db: db}).Transaction(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		return database.SetAuthRotation(ctx, tx, database.AuthRotationRecord{
+			TargetKeyType: "aes256k",
+			State:         database.AuthRotationStateBlocked,
+			Stage:         database.AuthRotationStageRotateClients,
+			ClientName:    "client.radosgw.gateway",
+			Blocker:       "paused",
+		})
+	})
+	require.NoError(t, err)
+
+	checkedTypes = nil
+	checkCipherCompatibilityFunc = func(ctx context.Context, targetKeyType string) error {
+		checkedTypes = append(checkedTypes, targetKeyType)
+		return nil
+	}
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: &sqliteTxAdapter{db: db}}}
+	_, err = ExecuteAuthRotation(context.Background(), state, "", "client.radosgw.gateway")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"aes256k"}, checkedTypes,
+		"the gate must check the resumed record's target, not the empty request")
+	require.Eventually(t, func() bool {
+		var stateStr string
+		err := db.QueryRow(`SELECT state FROM auth_rotation WHERE id = 1`).Scan(&stateStr)
+		return err == nil && stateStr == database.AuthRotationStateCompleted
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func TestExecuteAuthRotationFullRequiresKeyType(t *testing.T) {
+	origResolve := resolveTargetKeyTypeFunc
+	origReadiness := checkAuthRotationReadinessFunc
+	defer func() {
+		resolveTargetKeyTypeFunc = origResolve
+		checkAuthRotationReadinessFunc = origReadiness
+	}()
+
+	// The trap the requirement guards against: the cluster's preferred
+	// cipher is still aes, so a bare full rotation would re-key everything
+	// to aes and report success without advancing the cipher migration.
+	resolveTargetKeyTypeFunc = func(ctx context.Context, requestedType string) (string, error) {
+		if requestedType == "" {
+			return "aes", nil
+		}
+		return requestedType, nil
+	}
+	readinessRan := false
+	checkAuthRotationReadinessFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string) error {
+		readinessRan = true
+		return nil
+	}
+
+	rec, err := ExecuteAuthRotation(context.Background(), nil, "", "")
+	require.Error(t, err)
+	assert.Nil(t, rec)
+	assert.Contains(t, err.Error(), "--key-type is required for a full rotation")
+	assert.False(t, readinessRan, "the refusal must happen before any rotation work starts")
+
+	// An explicit --key-type proceeds past the gate into the pipeline.
+	checkAuthRotationReadinessFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string) error {
+		return fmt.Errorf("stop here")
+	}
+	_, err = ExecuteAuthRotation(context.Background(), nil, "aes256k", "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "stop here")
+
+	// --client rotations keep the preferred-cipher default and may omit it.
+	checkCipherCalls := []string{}
+	origCipherCompat := checkCipherCompatibilityFunc
+	defer func() { checkCipherCompatibilityFunc = origCipherCompat }()
+	checkCipherCompatibilityFunc = func(ctx context.Context, targetKeyType string) error {
+		checkCipherCalls = append(checkCipherCalls, targetKeyType)
+		return nil
+	}
+	origDump := dumpAuthKeysFunc
+	defer func() { dumpAuthKeysFunc = origDump }()
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{{EntityName: "client.radosgw.gateway", EntityType: "client"}}, nil
+	}
+	origRotateSingle := rotateSingleClientKeyFunc
+	defer func() { rotateSingleClientKeyFunc = origRotateSingle }()
+	rotateSingleClientKeyFunc = func(ctx context.Context, s interfaces.StateInterface, clientName string, targetKeyType string) error {
+		assert.Equal(t, "aes", targetKeyType, "an omitted --key-type resolves to the preferred cipher for --client")
+		return nil
+	}
+
+	rec, err = ExecuteAuthRotation(context.Background(), nil, "", "client.radosgw.gateway")
+	require.NoError(t, err)
+	assert.Equal(t, "completed", rec.State)
+	assert.Equal(t, []string{"aes"}, checkCipherCalls)
 }
 
 func TestRunAuthRotationPipelineResume(t *testing.T) {
@@ -2899,22 +3304,34 @@ func TestRotateSingleClientKeyDistributesToConsumers(t *testing.T) {
 		return committedKeyring, nil
 	}
 	distributeClientKeyringsFunc = func(ctx context.Context, s interfaces.StateInterface, localMember string, entity string, pendingSecret string, finalKeyring string, activate bool) (map[string]bool, error) {
-		if pendingSecret != "" {
-			// Pre-commit deployment: must happen before the commit.
-			assert.NotContains(t, log, "commit", "pending keyring must be deployed before the commit retires the old key")
+		switch {
+		case pendingSecret != "":
+			// Staging round: must happen before the commit, and must NOT
+			// activate — a consumer that loaded the pending key now would
+			// promote it (first-use promotion) while other consumers still
+			// hold the old key.
+			assert.NotContains(t, log, "commit", "pending keyring must be staged before the commit retires the old key")
+			assert.NotContains(t, log, "activate", "staging must complete on every consumer before any activation")
 			assert.Equal(t, newKey, pendingSecret)
-			assert.True(t, activate)
-		} else {
+			assert.False(t, activate, "staging must not activate: first-use promotion would retire the old key before all consumers hold the new one")
+			log = append(log, "stage")
+		case activate:
+			// Activation round: no keyring content, services reload only
+			// after the commit retired the old key.
+			assert.Empty(t, finalKeyring)
+			assert.Contains(t, log, "commit", "consumers must not be activated before the commit")
+			log = append(log, "activate")
+		default:
 			assert.Equal(t, committedKeyring, finalKeyring)
-			assert.False(t, activate)
+			assert.Contains(t, log, "activate", "finalization must follow activation")
+			log = append(log, "finalize")
 		}
-		log = append(log, "deploy-pending")
 		return map[string]bool{"node-a": true, "node-b": true}, nil
 	}
 
 	err := RotateSingleClientKey(context.Background(), nil, "client.radosgw.gateway", "aes256k")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"deploy-pending", "commit", "fetch-committed", "deploy-pending"}, log)
+	assert.Equal(t, []string{"stage", "commit", "activate", "fetch-committed", "finalize"}, log)
 }
 
 func TestRotateSingleClientKeyConsumerNotConfirmed(t *testing.T) {
@@ -2959,6 +3376,252 @@ func TestRotateSingleClientKeyConsumerNotConfirmed(t *testing.T) {
 	assert.Contains(t, err.Error(), "node-c did not confirm deployment")
 	assert.Contains(t, err.Error(), "not committing")
 	assert.False(t, commitCalled, "commit must not run when a consumer has not received the key")
+}
+
+func TestPendingKeyAlreadyPromoted(t *testing.T) {
+	origDump := dumpAuthKeysFunc
+	defer func() { dumpAuthKeysFunc = origDump }()
+
+	// Pending key still present: not promoted, the caller must commit.
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{{EntityName: "client.x", EntityType: "client", KeyType: "aes", PendingKeyType: "aes256k"}}, nil
+	}
+	promoted, err := pendingKeyAlreadyPromoted(context.Background(), "client.x", "aes256k")
+	require.NoError(t, err)
+	assert.False(t, promoted)
+
+	// No pending key and the active key already carries the target cipher:
+	// first-use authentication promoted it.
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{{EntityName: "client.x", EntityType: "client", KeyType: "aes256k", PendingKeyType: "none"}}, nil
+	}
+	promoted, err = pendingKeyAlreadyPromoted(context.Background(), "client.x", "aes256k")
+	require.NoError(t, err)
+	assert.True(t, promoted)
+
+	// No pending key but the active key is still on the old cipher: not
+	// promoted (the explicit commit surfaces Ceph's error for this state).
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{{EntityName: "client.x", EntityType: "client", KeyType: "aes", PendingKeyType: ""}}, nil
+	}
+	promoted, err = pendingKeyAlreadyPromoted(context.Background(), "client.x", "aes256k")
+	require.NoError(t, err)
+	assert.False(t, promoted)
+
+	// Entity missing from the dump: an error, not a guess.
+	_, err = pendingKeyAlreadyPromoted(context.Background(), "client.missing", "aes256k")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found")
+}
+
+func TestRotateSingleClientKeySkipsCommitWhenAlreadyPromoted(t *testing.T) {
+	origPending := getOrCreatePendingKeyFunc
+	origDump := dumpAuthKeysFunc
+	origConsumers := clientConsumerMembersFunc
+	origDistribute := distributeClientKeyringsFunc
+	origCommit := commitPendingKeyFunc
+	origGetKeyring := getEntityKeyringFunc
+	defer func() {
+		getOrCreatePendingKeyFunc = origPending
+		dumpAuthKeysFunc = origDump
+		clientConsumerMembersFunc = origConsumers
+		distributeClientKeyringsFunc = origDistribute
+		commitPendingKeyFunc = origCommit
+		getEntityKeyringFunc = origGetKeyring
+	}()
+
+	entity := "client.radosgw.gateway"
+	newKey := "AQB0ZXN0bmV3a2V5AQIDBAUGBwgJCgsMDQ4PAA=="
+
+	getOrCreatePendingKeyFunc = func(ctx context.Context, e string) (string, error) {
+		return newKey, nil
+	}
+	dumpCalls := 0
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		dumpCalls++
+		if dumpCalls == 1 {
+			// ensurePendingKeyType: the pending key was minted with the
+			// right cipher.
+			return []AuthKeyEntry{{EntityName: entity, EntityType: "client", KeyType: "aes", PendingKeyType: "aes256k"}}, nil
+		}
+		// Promotion check: a staged consumer already authenticated with the
+		// pending key and Ceph promoted it (first-use promotion).
+		return []AuthKeyEntry{{EntityName: entity, EntityType: "client", KeyType: "aes256k", PendingKeyType: "none"}}, nil
+	}
+	clientConsumerMembersFunc = func(ctx context.Context, s interfaces.StateInterface, e string) ([]string, error) {
+		return []string{"node-a"}, nil
+	}
+	commitCalled := false
+	commitPendingKeyFunc = func(ctx context.Context, e string) error {
+		commitCalled = true
+		return nil
+	}
+	getEntityKeyringFunc = func(ctx context.Context, e string) (string, error) {
+		return "[" + entity + "]\n\tkey = " + newKey + "\n", nil
+	}
+	rounds := []string{}
+	distributeClientKeyringsFunc = func(ctx context.Context, s interfaces.StateInterface, localMember string, e string, pendingSecret string, finalKeyring string, activate bool) (map[string]bool, error) {
+		switch {
+		case pendingSecret != "":
+			assert.False(t, activate)
+			rounds = append(rounds, "stage")
+		case activate:
+			rounds = append(rounds, "activate")
+		default:
+			rounds = append(rounds, "finalize")
+		}
+		return map[string]bool{"node-a": true}, nil
+	}
+
+	err := RotateSingleClientKey(context.Background(), nil, entity, "aes256k")
+	require.NoError(t, err)
+	assert.False(t, commitCalled, "explicit commit must be skipped when first-use promotion already promoted the key")
+	assert.Equal(t, []string{"stage", "activate", "finalize"}, rounds)
+}
+
+// Regression for the reported first-use promotion failure: the activation of
+// a later consumer fails AFTER an earlier consumer was reloaded. The later
+// consumer must not be left holding a revoked credential: staging completed
+// for every consumer (in its own round, before any activation), so its
+// keyring on disk already carries the new key.
+func TestRotateSingleClientKeyStagesBeforeActivating(t *testing.T) {
+	origPending := getOrCreatePendingKeyFunc
+	origDump := dumpAuthKeysFunc
+	origConsumers := clientConsumerMembersFunc
+	origSend := sendClientDeployFunc
+	origLocal := deployClientKeyringsLocallyFunc
+	origCommit := commitPendingKeyFunc
+	origGetKeyring := getEntityKeyringFunc
+	defer func() {
+		getOrCreatePendingKeyFunc = origPending
+		dumpAuthKeysFunc = origDump
+		clientConsumerMembersFunc = origConsumers
+		sendClientDeployFunc = origSend
+		deployClientKeyringsLocallyFunc = origLocal
+		commitPendingKeyFunc = origCommit
+		getEntityKeyringFunc = origGetKeyring
+	}()
+
+	entity := "client.radosgw.gateway"
+	newKey := "AQB0ZXN0bmV3a2V5AQIDBAUGBwgJCgsMDQ4PAA=="
+
+	getOrCreatePendingKeyFunc = func(ctx context.Context, e string) (string, error) {
+		return newKey, nil
+	}
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{{EntityName: entity, EntityType: "client", KeyType: "aes", PendingKeyType: "aes256k"}}, nil
+	}
+	clientConsumerMembersFunc = func(ctx context.Context, s interfaces.StateInterface, e string) ([]string, error) {
+		return []string{"node-b", "node-c"}, nil
+	}
+	// The coordinator itself does not consume the credential.
+	deployClientKeyringsLocallyFunc = func(ctx context.Context, s interfaces.StateInterface, localMember string, e string, pendingSecret string, finalKeyring string, activate bool) (bool, error) {
+		return false, nil
+	}
+
+	requests := []types.MemberClientRotateRequest{}
+	events := []string{}
+	sendClientDeployFunc = func(ctx context.Context, s mcTypes.State, req types.MemberClientRotateRequest) (map[string][]string, error) {
+		requests = append(requests, req)
+		switch {
+		case len(req.PendingKeys) > 0:
+			// Staging round: both consumers confirm.
+			events = append(events, "stage")
+			return map[string][]string{"node-b": {entity}, "node-c": {entity}}, nil
+		case len(req.Activate) > 0:
+			// Activation round: node-b reloads (and with first-use promotion
+			// semantics this is where the key flips); the fanout then fails
+			// on node-c, the later consumer.
+			events = append(events, "activate")
+			return map[string][]string{"node-b": {entity}}, fmt.Errorf("node-c: connection refused")
+		}
+		return nil, fmt.Errorf("unexpected request: %+v", req)
+	}
+	commitPendingKeyFunc = func(ctx context.Context, e string) error {
+		events = append(events, "commit")
+		return nil
+	}
+	getEntityKeyringFunc = func(ctx context.Context, e string) (string, error) {
+		events = append(events, "fetch-committed")
+		return "[" + entity + "]\n\tkey = " + newKey + "\n", nil
+	}
+
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a"}}
+	err := RotateSingleClientKey(context.Background(), state, entity, "aes256k")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to activate rotated credential")
+
+	// Ordering: the staging round completed for every consumer before the
+	// commit and before any activation; the finalize round is never reached
+	// after the activation failure.
+	assert.Equal(t, []string{"stage", "commit", "activate"}, events)
+
+	// The staging round carried the pending keyring with no activation ...
+	require.Len(t, requests, 2)
+	assert.Equal(t, map[string]string{entity: newKey}, requests[0].PendingKeys)
+	assert.Empty(t, requests[0].Activate)
+	// ... and the activation round only asked for the reload: node-c holds
+	// the staged pending keyring despite failing to reload, so it loads the
+	// new credential on its next successful service start instead of being
+	// left with a revoked key.
+	assert.Equal(t, []string{entity}, requests[1].Activate)
+	assert.Empty(t, requests[1].PendingKeys)
+}
+
+// A staging failure on a later consumer must leave the cluster fully on the
+// old credential: no commit, and no consumer activated.
+func TestRotateSingleClientKeyStagingFailureSkipsCommitAndActivation(t *testing.T) {
+	origPending := getOrCreatePendingKeyFunc
+	origDump := dumpAuthKeysFunc
+	origConsumers := clientConsumerMembersFunc
+	origSend := sendClientDeployFunc
+	origLocal := deployClientKeyringsLocallyFunc
+	origCommit := commitPendingKeyFunc
+	defer func() {
+		getOrCreatePendingKeyFunc = origPending
+		dumpAuthKeysFunc = origDump
+		clientConsumerMembersFunc = origConsumers
+		sendClientDeployFunc = origSend
+		deployClientKeyringsLocallyFunc = origLocal
+		commitPendingKeyFunc = origCommit
+	}()
+
+	entity := "client.radosgw.gateway"
+	newKey := "AQB0ZXN0bmV3a2V5AQIDBAUGBwgJCgsMDQ4PAA=="
+
+	getOrCreatePendingKeyFunc = func(ctx context.Context, e string) (string, error) {
+		return newKey, nil
+	}
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{{EntityName: entity, EntityType: "client", KeyType: "aes", PendingKeyType: "aes256k"}}, nil
+	}
+	clientConsumerMembersFunc = func(ctx context.Context, s interfaces.StateInterface, e string) ([]string, error) {
+		return []string{"node-b", "node-c"}, nil
+	}
+	deployClientKeyringsLocallyFunc = func(ctx context.Context, s interfaces.StateInterface, localMember string, e string, pendingSecret string, finalKeyring string, activate bool) (bool, error) {
+		return false, nil
+	}
+
+	fanouts := 0
+	sendClientDeployFunc = func(ctx context.Context, s mcTypes.State, req types.MemberClientRotateRequest) (map[string][]string, error) {
+		fanouts++
+		assert.Empty(t, req.Activate, "no activation may be requested while staging is incomplete")
+		assert.NotEmpty(t, req.PendingKeys)
+		// node-b staged, but the fanout fails on the later consumer node-c.
+		return map[string][]string{"node-b": {entity}}, fmt.Errorf("node-c: connection refused")
+	}
+	commitCalled := false
+	commitPendingKeyFunc = func(ctx context.Context, e string) error {
+		commitCalled = true
+		return nil
+	}
+
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a"}}
+	err := RotateSingleClientKey(context.Background(), state, entity, "aes256k")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to stage pending keyring")
+	assert.Equal(t, 1, fanouts, "the staging failure must abort before the activation and finalization rounds")
+	assert.False(t, commitCalled, "commit must not run when staging failed: the old key is still the only one in use")
 }
 
 func TestClientConsumerMembers(t *testing.T) {
@@ -3071,7 +3734,7 @@ func TestDeployClientKeyringsOwnership(t *testing.T) {
 	// Rotating node B's identity on node A must not touch node A's ganesha
 	// keyring (the reported NFS ownership bug).
 	deployed, err := DeployClientKeyrings(context.Background(), nil, "node-a",
-		map[string]string{"client.nfs.abc-123.node-b": secret}, nil)
+		map[string]string{"client.nfs.abc-123.node-b": secret}, nil, nil)
 	require.NoError(t, err)
 	assert.Empty(t, deployed)
 	content, err := os.ReadFile(ganeshaKeyring)
@@ -3080,7 +3743,7 @@ func TestDeployClientKeyringsOwnership(t *testing.T) {
 
 	// Node B deploys its own identity.
 	deployed, err = DeployClientKeyrings(context.Background(), nil, "node-b",
-		map[string]string{"client.nfs.abc-123.node-b": secret}, nil)
+		map[string]string{"client.nfs.abc-123.node-b": secret}, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"client.nfs.abc-123.node-b"}, deployed)
 	content, err = os.ReadFile(ganeshaKeyring)
@@ -3412,14 +4075,19 @@ func TestExecuteAuthRotationReturnsIndependentSnapshot(t *testing.T) {
 	origResolve := resolveTargetKeyTypeFunc
 	origDump := dumpAuthKeysFunc
 	origAdmin := rotateAdminKeyFunc
+	origCipherCompat := checkCipherCompatibilityFunc
 	defer func() {
 		resolveTargetKeyTypeFunc = origResolve
 		dumpAuthKeysFunc = origDump
 		rotateAdminKeyFunc = origAdmin
+		checkCipherCompatibilityFunc = origCipherCompat
 	}()
 
 	resolveTargetKeyTypeFunc = func(ctx context.Context, requestedType string) (string, error) {
 		return "aes256k", nil
+	}
+	checkCipherCompatibilityFunc = func(ctx context.Context, targetKeyType string) error {
+		return nil
 	}
 	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
 		return []AuthKeyEntry{

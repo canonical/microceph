@@ -179,9 +179,12 @@ func cmdAuthRotateMemberPost(s mcTypes.State, r *http.Request) mcTypes.Response 
 
 // cmdAuthRotateClientsPost handles the per-member client keyring deployment
 // step: this member writes the given client keyrings to its local consumer
-// paths (entities it does not consume are skipped) and restarts the
-// associated services for pending-key deployment, so the coordinator can
-// verify that every consumer received the new key before committing.
+// paths (entities it does not consume are skipped) and reloads the associated
+// services only for entities listed in activate. Pending-key deployment never
+// activates, so the coordinator can verify that every consumer received the
+// new key before any of them loads it: Ceph promotes a pending key on first
+// authentication, and an early consumer reload would retire the old key while
+// other consumers still hold it.
 func cmdAuthRotateClientsPost(s mcTypes.State, r *http.Request) mcTypes.Response {
 	var req types.MemberClientRotateRequest
 
@@ -190,8 +193,8 @@ func cmdAuthRotateClientsPost(s mcTypes.State, r *http.Request) mcTypes.Response
 		return mcTypes.BadRequest(fmt.Errorf("failed to decode request body: %w", err))
 	}
 
-	if len(req.PendingKeys) == 0 && len(req.Finalize) == 0 {
-		return mcTypes.BadRequest(fmt.Errorf("pending_keys or finalize is required for client keyring deployment"))
+	if len(req.PendingKeys) == 0 && len(req.Finalize) == 0 && len(req.Activate) == 0 {
+		return mcTypes.BadRequest(fmt.Errorf("pending_keys, activate or finalize is required for client keyring deployment"))
 	}
 
 	cephState := interfaces.CephState{State: s}
@@ -200,7 +203,7 @@ func cmdAuthRotateClientsPost(s mcTypes.State, r *http.Request) mcTypes.Response
 		localMember = cephState.ClusterState().Name()
 	}
 
-	deployed, err := deployClientKeyringsFunc(r.Context(), cephState, localMember, req.PendingKeys, req.Finalize)
+	deployed, err := deployClientKeyringsFunc(r.Context(), cephState, localMember, req.PendingKeys, req.Finalize, req.Activate)
 	if err != nil {
 		logger.Errorf("Failed member client keyring deployment: %v", err)
 		return mcTypes.InternalError(err)

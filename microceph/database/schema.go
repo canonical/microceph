@@ -26,6 +26,7 @@ var SchemaExtensions = []cluster.Update{
 	schemaUpdate11,
 	schemaUpdate12,
 	schemaUpdate13,
+	schemaUpdate14,
 }
 
 // getClusterTableName returns the name of the table that holds the record of cluster members from sqlite_master.
@@ -354,16 +355,16 @@ CREATE TABLE rgw_frontends (
 	return err
 }
 
-// schemaUpdate12 adds the auth_rotation table. It is a single-row
+// schemaUpdate14 adds the auth_rotation table. It is a single-row
 // table tracking CephX authentication key rotation state, stage progress,
 // blockers, and concurrency lock tokens.
 //
-// The auth_rotation table is version 12 — not 10 — because main's
-// pre-existing schemaUpdate10 (mon.host member cleanup) and schemaUpdate11
-// (rgw_frontends) were already merged into this branch before the auth
+// The auth_rotation table is version 14 — not 12 — because main's
+// schemaUpdate12 (failure_domain_lock) and schemaUpdate13
+// (disks.removing_since) were merged into this branch before the auth
 // rotation feature landed; renumbering them would break the schema version
 // counter for clusters that already applied those versions.
-func schemaUpdate12(ctx context.Context, tx *sql.Tx) error {
+func schemaUpdate14(ctx context.Context, tx *sql.Tx) error {
 	stmt := `
 CREATE TABLE auth_rotation (
   id               INTEGER PRIMARY KEY NOT NULL DEFAULT 1,

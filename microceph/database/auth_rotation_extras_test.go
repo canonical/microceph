@@ -12,14 +12,14 @@ import (
 )
 
 // setupAuthRotationDB creates an in-memory SQLite database with the auth_rotation
-// table by running the real schemaUpdate12 migration.
+// table by running the real schemaUpdate14 migration.
 func setupAuthRotationDB(t *testing.T) *sql.DB {
 	t.Helper()
 	db := setupPlacementDB(t)
 
 	tx, err := db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	err = schemaUpdate12(context.Background(), tx)
+	err = schemaUpdate14(context.Background(), tx)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 
