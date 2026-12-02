@@ -21,9 +21,10 @@ Auth Rotation Suite Setup
     Add Loop Device As OSD
 
 Add Loop Device As OSD
-    [Documentation]    Configures a loop disk as an OSD to ensure storage daemons are active.
-    Run In VM And Check    sudo truncate -s 5G /tmp/loop-osd.img    30
-    Run In VM And Check    sudo microceph disk add /tmp/loop-osd.img    120
+    [Documentation]    Configures a loop-file OSD to ensure storage daemons are active.
+    ...    Uses the loop,<size>,<count> shorthand: 'disk add' itself requires a
+    ...    block device path and rejects plain backing files.
+    Run In VM And Check    sudo microceph disk add loop,5G,1    120
     Wait For OSD Count    1
 
 *** Test Cases ***
