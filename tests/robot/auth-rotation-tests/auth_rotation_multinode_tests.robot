@@ -43,10 +43,14 @@ Test Gateway Rotation Later Member Failure And Recovery
     # The gateway credential before the rotation, for comparison.
     ${old_key}=    Exec In Container    node-wrk0    microceph.ceph    auth    get-key    client.radosgw.gateway    timeout=30    check=True
 
-    # Simulate the later member being unable to reload its gateway: the service
-    # is stopped and disabled, so 'snap restart --reload' during activation
-    # fails. Staging (writing the keyring files) is unaffected.
-    Exec In Container    node-wrk2    snap    stop    --disable    microceph.rgw    timeout=60    check=True
+    # Simulate the later member being unable to reload its gateway: mask the
+    # service's systemd unit so the 'snap restart --reload' during activation
+    # fails (systemd refuses ALL operations on masked units, including reload).
+    # The daemon endpoint stays up and the rgw process keeps running, so
+    # staging (writing the keyring files) is unaffected — only the reload
+    # fails. ('snap stop --disable' does NOT work for this: snapd's restart
+    # happily starts a disabled service again.)
+    Exec In Container    node-wrk2    systemctl    mask    snap.microceph.rgw.service    timeout=60    check=True
 
     # Rotate the shared gateway credential: the commit retires the old key,
     # then activation fails on node-wrk2 — the run pauses blocked (exit 3).
@@ -65,9 +69,9 @@ Test Gateway Rotation Later Member Failure And Recovery
     Should Contain    ${staged_keyring.stdout}    ${committed_key.stdout.strip()}
     Should Not Contain    ${staged_keyring.stdout}    ${old_key.stdout.strip()}
 
-    # Recover: re-enable the member's gateway and re-run the rotation to
-    # completion.
-    Exec In Container    node-wrk2    snap    start    --enable    microceph.rgw    timeout=120    check=True
+    # Recover: unmask the member's gateway unit and re-run the rotation to
+    # completion (the re-run's activation reloads the still-running rgw).
+    Exec In Container    node-wrk2    systemctl    unmask    snap.microceph.rgw.service    timeout=60    check=True
     ${resume_res}=    Run In Container Unchecked    node-wrk0    microceph auth rotate --client client.radosgw.gateway    300
     Should Be Equal As Integers    ${resume_res.rc}    0
     Should Contain    ${resume_res.stdout}    Successfully rotated key for client.radosgw.gateway

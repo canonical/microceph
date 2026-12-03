@@ -45,13 +45,23 @@ Test Single Client Rotation
     Run In VM And Check    sudo microceph.ceph status    30
 
 Test Unmanaged Credential Blocker Detection
-    [Documentation]    Creating an unmanaged client with an insecure cipher must be flagged
-    ...    as a blocker by 'microceph auth status' during rotation. The blocked
-    ...    rotation must also fail with the distinct exit code 3 so automation
-    ...    can tell it apart from success (0) and generic failures (1).
+    [Documentation]    An unmanaged client whose cipher predates the rotation target
+    ...    must be flagged as a blocker by 'microceph auth status' during rotation.
+    ...    The blocked rotation must also fail with the distinct exit code 3 so
+    ...    automation can tell it apart from success (0) and generic failures (1).
     [Tags]    auth    rotate    blocker
-    # Create an unmanaged client with legacy aes cipher
+    # Recreate pre-migration cipher state: clusters installed on current Ceph
+    # releases are born on aes256k (as 'Test Initial Auth Status' shows), so an
+    # unmanaged client created now would already match the target and never
+    # block. Relax the cipher policy, mint the unmanaged client on aes, and
+    # reset client.admin to aes too (the next test needs the full run to pause
+    # for it at the finish step).
+    Run In VM And Check    sudo microceph.ceph config set mon mon_auth_allow_insecure_key true    30
+    Run In VM And Check    sudo microceph.ceph mon set auth_allowed_ciphers aes,aes256k    30
+    Run In VM And Check    sudo microceph.ceph mon set auth_preferred_cipher aes    30
     Run In VM And Check    sudo microceph.ceph auth get-or-create client.external-app mon 'allow r' osd 'allow r'    30
+    Run In VM And Check    sudo microceph auth rotate --client client.admin --key-type aes    120
+    Run In VM And Check    sudo microceph.ceph mon set auth_preferred_cipher aes256k    30
     # Run rotation targeting aes256k
     ${rotate_res}=    Run In VM    sudo microceph auth rotate --key-type aes256k    300
     # Rotation must pause at the blocker with the distinct blocked exit code
