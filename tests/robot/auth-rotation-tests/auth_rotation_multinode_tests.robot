@@ -48,9 +48,12 @@ Test Gateway Rotation Later Member Failure And Recovery
     # fails (systemd refuses ALL operations on masked units, including reload).
     # The daemon endpoint stays up and the rgw process keeps running, so
     # staging (writing the keyring files) is unaffected — only the reload
-    # fails. ('snap stop --disable' does NOT work for this: snapd's restart
-    # happily starts a disabled service again.)
-    Exec In Container    node-wrk2    systemctl    mask    snap.microceph.rgw.service    timeout=60    check=True
+    # fails. Two mechanisms that do NOT work for this: 'snap stop --disable'
+    # (snapd's restart happily starts a disabled service again) and a plain
+    # 'systemctl mask' (snapd's real unit file occupies /etc/systemd/system,
+    # so the mask symlink conflicts) — hence the runtime mask, whose override
+    # in /run/systemd/system takes precedence.
+    Exec In Container    node-wrk2    systemctl    mask    --runtime    snap.microceph.rgw.service    timeout=60    check=True
 
     # Rotate the shared gateway credential: the commit retires the old key,
     # then activation fails on node-wrk2 — the run pauses blocked (exit 3).
