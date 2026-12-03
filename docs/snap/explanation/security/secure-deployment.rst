@@ -1,3 +1,6 @@
+.. meta::
+  :description: Best practices for deploying MicroCeph securely: network segmentation, minimum privileges, auditing, logging and alerting.
+
 .. _secure-deployment-best-practices:
 
 Best practices for secure deployment
@@ -43,7 +46,7 @@ Auditing and centralized logging
 
   * Configure Ceph logging levels via Ceph configuration options,
     (e.g., ``log_to_file = true``, ``debug_mon``, ``debug_osd``). See :ref:`changing the log level <change-log-level>`
-    for how to set log levels. Ceph logs are found in :file:`/var/snap/microceph/common/logs/ceph/`.  
+    for how to set log levels. Ceph logs are found in :file:`/var/snap/microceph/common/logs/`, see :ref:`view-logs`.  
   * microcephd logs to :file:`/var/log/syslog`, see :ref:`changing the log level <change-log-level>` for details on setting log levels.  
 
 * Centralized Logging: Configure host-level standard log shipping mechanisms
