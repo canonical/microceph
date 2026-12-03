@@ -12,12 +12,15 @@ import (
 )
 
 func TestFilterLocalDisks(t *testing.T) {
-	// Mock config with functions that always return false (not mounted, not ceph device)
+	// Mock config with functions that always return false (not mounted, not ceph device, not held)
 	mockCfg := &common.DiskFilterConfig{
 		IsMountedFunc: func(device string) (bool, error) {
 			return false, nil
 		},
 		IsCephDeviceFunc: func(device string) (bool, error) {
+			return false, nil
+		},
+		IsHeldFunc: func(name string) (bool, error) {
 			return false, nil
 		},
 	}
@@ -227,12 +230,15 @@ func TestFilterLocalDisks(t *testing.T) {
 }
 
 func TestFilterLocalDisksPathPriority(t *testing.T) {
-	// Mock config with functions that always return false (not mounted, not ceph device)
+	// Mock config with functions that always return false (not mounted, not ceph device, not held)
 	mockCfg := &common.DiskFilterConfig{
 		IsMountedFunc: func(device string) (bool, error) {
 			return false, nil
 		},
 		IsCephDeviceFunc: func(device string) (bool, error) {
+			return false, nil
+		},
+		IsHeldFunc: func(name string) (bool, error) {
 			return false, nil
 		},
 	}
