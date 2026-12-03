@@ -43,17 +43,18 @@ Test Gateway Rotation Later Member Failure And Recovery
     # The gateway credential before the rotation, for comparison.
     ${old_key}=    Exec In Container    node-wrk0    microceph.ceph    auth    get-key    client.radosgw.gateway    timeout=30    check=True
 
-    # Simulate the later member being unable to reload its gateway: mask the
-    # service's systemd unit so the 'snap restart --reload' during activation
-    # fails (systemd refuses ALL operations on masked units, including reload).
-    # The daemon endpoint stays up and the rgw process keeps running, so
-    # staging (writing the keyring files) is unaffected — only the reload
-    # fails. Two mechanisms that do NOT work for this: 'snap stop --disable'
-    # (snapd's restart happily starts a disabled service again) and a plain
-    # 'systemctl mask' (snapd's real unit file occupies /etc/systemd/system,
-    # so the mask symlink conflicts) — hence the runtime mask, whose override
-    # in /run/systemd/system takes precedence.
-    Exec In Container    node-wrk2    systemctl    mask    --runtime    snap.microceph.rgw.service    timeout=60    check=True
+    # Simulate the later member being unable to activate the rotated
+    # credential: partition its Ceph (public) network. The microcluster API
+    # lives on eth0, so the member endpoint stays reachable and staging
+    # (writing the keyring files) succeeds; the commit retires the old key;
+    # but the activation on node-wrk2 can never confirm credential uptake —
+    # its rgw cannot reach the monitors on eth1 — and the run pauses blocked.
+    # (Service-level injections do NOT work: snapd's restart revives a
+    # 'snap stop --disable'd service, and neither a persistent nor a runtime
+    # 'systemctl mask' stops snapd's own restart path.) The partition also
+    # isolates node-wrk2's mon and OSD; quorum and the rotation carry on via
+    # the other members, and both recover when the rule is removed.
+    Exec In Container    node-wrk2    iptables -A OUTPUT -o eth1 -j DROP    timeout=60    check=True
 
     # Rotate the shared gateway credential: the commit retires the old key,
     # then activation fails on node-wrk2 — the run pauses blocked (exit 3).
@@ -72,9 +73,9 @@ Test Gateway Rotation Later Member Failure And Recovery
     Should Contain    ${staged_keyring.stdout}    ${committed_key.stdout.strip()}
     Should Not Contain    ${staged_keyring.stdout}    ${old_key.stdout.strip()}
 
-    # Recover: unmask the member's gateway unit and re-run the rotation to
-    # completion (the re-run's activation reloads the still-running rgw).
-    Exec In Container    node-wrk2    systemctl    unmask    snap.microceph.rgw.service    timeout=60    check=True
+    # Recover: lift the network partition and re-run the rotation to
+    # completion.
+    Exec In Container    node-wrk2    iptables -D OUTPUT -o eth1 -j DROP    timeout=60    check=True
     ${resume_res}=    Run In Container Unchecked    node-wrk0    microceph auth rotate --client client.radosgw.gateway    300
     Should Be Equal As Integers    ${resume_res.rc}    0
     Should Contain    ${resume_res.stdout}    Successfully rotated key for client.radosgw.gateway
