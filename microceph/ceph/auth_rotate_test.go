@@ -2678,7 +2678,7 @@ func TestExecuteAuthRotationSingleClientCipherGate(t *testing.T) {
 	// 3. Resume with an empty --key-type: the gate must check the record's
 	//    target, not the (deliberately unresolved) empty request.
 	db := newAuthRotationSQLiteDB(t)
-	err = (&sqliteTxAdapter{db: db}).Transaction(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+	err = (&sqliteTxAdapter{db: db}).Transaction(mcTypes.ContextWithLogger(context.Background()), func(ctx context.Context, tx *sql.Tx) error {
 		return database.SetAuthRotation(ctx, tx, database.AuthRotationRecord{
 			TargetKeyType: "aes256k",
 			State:         database.AuthRotationStateBlocked,
@@ -2695,7 +2695,7 @@ func TestExecuteAuthRotationSingleClientCipherGate(t *testing.T) {
 		return nil
 	}
 	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: &sqliteTxAdapter{db: db}}}
-	_, err = ExecuteAuthRotation(context.Background(), state, "", "client.radosgw.gateway")
+	_, err = ExecuteAuthRotation(mcTypes.ContextWithLogger(context.Background()), state, "", "client.radosgw.gateway")
 	require.NoError(t, err)
 	assert.Equal(t, []string{"aes256k"}, checkedTypes,
 		"the gate must check the resumed record's target, not the empty request")
@@ -4035,6 +4035,14 @@ type sqliteTxAdapter struct {
 }
 
 func (a *sqliteTxAdapter) Transaction(ctx context.Context, f func(context.Context, *sql.Tx) error) error {
+	// Mirror microcluster's transaction contract: its query.Retry requires a
+	// logger in the context and fails with "Logger does not exist on
+	// context" otherwise. Enforcing that here keeps the detached rotation
+	// paths honest about the contexts they build.
+	if ctx.Value(mcTypes.CtxLogger) == nil {
+		return fmt.Errorf("Logger does not exist on context")
+	}
+
 	tx, err := a.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -4107,7 +4115,7 @@ func TestExecuteAuthRotationReturnsIndependentSnapshot(t *testing.T) {
 
 	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: &sqliteTxAdapter{db: db}}}
 
-	rec, err := ExecuteAuthRotation(context.Background(), state, "aes256k", "client.admin")
+	rec, err := ExecuteAuthRotation(mcTypes.ContextWithLogger(context.Background()), state, "aes256k", "client.admin")
 	require.NoError(t, err)
 
 	// The worker is mid-rotation and has already advanced the original

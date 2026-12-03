@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1858,7 +1859,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 		// heartbeat failed); the outcome must still be recorded, so the
 		// persist runs on a fresh bounded context and only while this worker
 		// still holds the lock.
-		persistRotationRecord(s, lockToken, rec)
+		persistRotationRecord(ctx, s, lockToken, rec)
 		return rec, fmt.Errorf("%s: %w", msg, err)
 	}
 
@@ -1937,7 +1938,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 			rec.State = database.AuthRotationStateBlocked
 			rec.Blocker = clientResult.BlockerMessage
 			rec.StepProgress = progress.String()
-			persistRotationRecord(s, lockToken, rec)
+			persistRotationRecord(ctx, s, lockToken, rec)
 			return rec, nil
 		}
 	}
@@ -1955,7 +1956,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 			rec.State = database.AuthRotationStateBlocked
 			rec.Blocker = err.Error()
 			rec.StepProgress = progress.String()
-			persistRotationRecord(s, lockToken, rec)
+			persistRotationRecord(ctx, s, lockToken, rec)
 			return rec, nil
 		}
 
@@ -1971,7 +1972,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 	rec.State = database.AuthRotationStateCompleted
 	rec.Blocker = ""
 	rec.Detail = ""
-	persistRotationRecord(s, lockToken, rec)
+	persistRotationRecord(ctx, s, lockToken, rec)
 
 	return rec, nil
 }
@@ -2056,7 +2057,7 @@ func runSingleClientRotation(ctx context.Context, s interfaces.StateInterface, r
 		// The rotation context may already be cancelled here; the outcome
 		// must still be recorded, so the persist runs on a fresh bounded
 		// context and only while this worker still holds the lock.
-		persistRotationRecord(s, lockToken, rec)
+		persistRotationRecord(ctx, s, lockToken, rec)
 		return rec, rotateErr
 	}
 
@@ -2065,7 +2066,7 @@ func runSingleClientRotation(ctx context.Context, s interfaces.StateInterface, r
 		rec.State = database.AuthRotationStateCompleted
 		rec.Stage = database.AuthRotationStageFinishSafely
 		rec.Blocker = ""
-		persistRotationRecord(s, lockToken, rec)
+		persistRotationRecord(ctx, s, lockToken, rec)
 		return rec, nil
 	}
 
@@ -2080,7 +2081,7 @@ func runSingleClientRotation(ctx context.Context, s interfaces.StateInterface, r
 	rec.State = database.AuthRotationStateInProgress
 	rec.Blocker = ""
 	rec.Detail = ""
-	persistRotationRecord(s, lockToken, rec)
+	persistRotationRecord(ctx, s, lockToken, rec)
 	return runAuthRotationPipelineFunc(ctx, s, rec, resolvedKeyType, lockToken)
 }
 
@@ -2106,6 +2107,21 @@ func ensureAdminReadyForFinish(ctx context.Context, targetKeyType string) error 
 	}
 
 	return nil
+}
+
+// detachedRotationContext returns a context detached from any request
+// lifetime but carrying the logger (when the parent has one) that
+// microcluster's database transaction layer requires in the context:
+// internal/db/query.Retry fails with "Logger does not exist on context"
+// without it, which broke every detached-path transaction in the rotation
+// worker. Context values (unlike cancellation) propagate, so extracting the
+// logger still works when the parent is already cancelled (final persist,
+// lock release).
+func detachedRotationContext(ctx context.Context) context.Context {
+	if l, ok := ctx.Value(mcTypes.CtxLogger).(*slog.Logger); ok {
+		return mcTypes.ContextWithLogger(context.Background(), l)
+	}
+	return mcTypes.ContextWithLogger(context.Background())
 }
 
 // ExecuteAuthRotation starts or resumes a CephX key rotation and returns the
@@ -2263,8 +2279,10 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 	}
 
 	// Detach the rotation. runCtx is deliberately not derived from the
-	// request context: the rotation outlives the triggering request.
-	runCtx, cancelRotation := context.WithCancel(context.Background())
+	// request context: the rotation outlives the triggering request. The
+	// logger is carried over, though: microcluster's database transaction
+	// layer requires it in the context.
+	runCtx, cancelRotation := context.WithCancel(detachedRotationContext(ctx))
 
 	var currentToken atomic.Int64
 	currentToken.Store(token)
@@ -2285,7 +2303,7 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 			case <-ticker.C:
 				newToken := time.Now().UnixNano()
 				var renewed bool
-				err := s.ClusterState().Database().Transaction(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+				err := s.ClusterState().Database().Transaction(detachedRotationContext(ctx), func(ctx context.Context, tx *sql.Tx) error {
 					var err error
 					renewed, err = database.RenewAuthRotationLock(ctx, tx, currentToken.Load(), newToken)
 					return err
@@ -2314,7 +2332,7 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 			// token, then give the lock back.
 			cancelRotation()
 			<-heartbeatDone
-			_ = s.ClusterState().Database().Transaction(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+			_ = s.ClusterState().Database().Transaction(detachedRotationContext(ctx), func(ctx context.Context, tx *sql.Tx) error {
 				_, err := database.ReleaseAuthRotationLock(ctx, tx, currentToken.Load())
 				return err
 			})
@@ -2586,17 +2604,19 @@ func RotateLocalMGRKey(ctx context.Context, keyType string, hostname string) (re
 const authRotationPersistTimeout = 30 * time.Second
 
 // persistRotationRecord writes the rotation record on a fresh bounded context
-// (never the rotation's own, which may already be cancelled) and only while
-// the rotation lock is still held by the worker's current token, so a worker
-// that lost the lock to a newer attempt cannot overwrite the new attempt's
-// record. Best effort: a failed persist is logged; the stale-lease reclaim
-// remains the recovery path for a record stuck in_progress.
-func persistRotationRecord(s interfaces.StateInterface, lockToken func() int64, rec *database.AuthRotationRecord) {
+// (never the rotation's own, which may already be cancelled; only the logger
+// is carried over, since microcluster's transaction layer requires it in the
+// context) and only while the rotation lock is still held by the worker's
+// current token, so a worker that lost the lock to a newer attempt cannot
+// overwrite the new attempt's record. Best effort: a failed persist is
+// logged; the stale-lease reclaim remains the recovery path for a record
+// stuck in_progress.
+func persistRotationRecord(ctx context.Context, s interfaces.StateInterface, lockToken func() int64, rec *database.AuthRotationRecord) {
 	if s == nil || s.ClusterState() == nil || s.ClusterState().Database() == nil {
 		return
 	}
 
-	persistCtx, cancel := context.WithTimeout(context.Background(), authRotationPersistTimeout)
+	persistCtx, cancel := context.WithTimeout(detachedRotationContext(ctx), authRotationPersistTimeout)
 	defer cancel()
 
 	err := s.ClusterState().Database().Transaction(persistCtx, func(ctx context.Context, tx *sql.Tx) error {
