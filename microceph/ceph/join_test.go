@@ -156,3 +156,39 @@ func TestSetJoinAZEmptyIsNoop(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, store.tags, 0, "no host tags should be created")
 }
+
+func TestIsSingleAddressNetwork(t *testing.T) {
+	tests := []struct {
+		name    string
+		subnets string
+		want    bool
+	}{
+		{name: "ipv4 host prefix", subnets: "10.15.15.51/32", want: true},
+		{name: "ipv6 host prefix", subnets: "fd00::51/128", want: true},
+		{name: "several host prefixes", subnets: "10.15.15.51/32, fd00::51/128", want: true},
+		{name: "ipv4 subnet", subnets: "10.15.15.0/24", want: false},
+		{name: "ipv6 subnet", subnets: "fd00::/64", want: false},
+		{name: "host prefix and subnet", subnets: "10.15.15.51/32,10.16.0.0/16", want: false},
+		{name: "empty", subnets: "", want: false},
+		{name: "invalid", subnets: "not-a-cidr", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isSingleAddressNetwork(tt.subnets))
+		})
+	}
+}
+
+func TestJoinPublicNetworkHintSingleAddress(t *testing.T) {
+	hint := joinPublicNetworkHint("10.15.15.51/32")
+	assert.Contains(t, hint, "public network 10.15.15.51/32 only holds a single address")
+	assert.Contains(t, hint, "--public-network")
+}
+
+func TestJoinPublicNetworkHintSubnet(t *testing.T) {
+	hint := joinPublicNetworkHint("10.15.15.0/24")
+	assert.Contains(t, hint, "every member needs an address on public network 10.15.15.0/24")
+	assert.NotContains(t, hint, "single address")
+	assert.Contains(t, hint, "--public-network")
+}

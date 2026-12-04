@@ -312,6 +312,7 @@ Noout
 nr
 observability
 OLM
+OpenFabric
 OpenSSL
 openstack
 OpenStack

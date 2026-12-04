@@ -1,3 +1,6 @@
+.. meta::
+   :description: How to install MicroCeph on three machines and join them into a multi-node cluster.
+
 .. _multi-node-install:
 
 Multi-node install
@@ -84,6 +87,21 @@ Initialise the cluster with the :command:`cluster bootstrap` command:
 .. code-block:: none
 
    sudo microceph cluster bootstrap
+
+.. note::
+
+   By default the Ceph public network is taken from the network of the
+   address MicroCeph listens on, and it cannot be changed once the cluster is
+   bootstrapped. Every node that joins needs an address on it.
+
+   If the nodes only carry a host address, such as the ``/32`` loopback
+   addresses of a routed full mesh (for example OpenFabric), the detected
+   public network holds node-1 alone and the other nodes cannot join. In that
+   case pass a public network that covers the address of every node:
+
+   .. code-block:: none
+
+      sudo microceph cluster bootstrap --public-network 10.15.15.0/24
 
 Tokens are needed to join the other two nodes to the cluster. Generate these
 with the :command:`cluster add` command.
