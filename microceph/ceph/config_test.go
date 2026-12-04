@@ -505,3 +505,31 @@ func (s *configSuite) TestCephConfFileRendersMultiSubnetPublicNetwork() {
 	assert.NoError(s.T(), err)
 	assert.Contains(s.T(), string(rendered), "public_network = "+multiSubnet)
 }
+
+// TestUpdateConfigNoAddressOnPublicNetwork verifies that UpdateConfig reports a
+// host without an address on the public network with publicNetworkIPError, so
+// the join path can recognise it and explain how to recover (issue #648).
+func (s *configSuite) TestUpdateConfigNoAddressOnPublicNetwork() {
+	s.CopyCephConfigs()
+
+	configMap := map[string]string{
+		"fsid":                 "test-fsid",
+		"public_network":       "10.15.15.51/32",
+		"keyring.client.admin": "test-admin-key",
+		"mon.host.1":           "10.15.15.51",
+	}
+	state := s.setupUpdateConfigMocks(configMap)
+
+	lookupErr := errors.New("no local IP belongs to any of the listed subnets [10.15.15.51/32]")
+	net := mocks.NewNetworkIntf(s.T())
+	net.On("FindIpOnSubnet", "10.15.15.51/32").Return("", lookupErr).Once()
+	common.Network = net
+
+	err := UpdateConfig(context.Background(), state)
+
+	var pubNetErr *publicNetworkIPError
+	assert.ErrorAs(s.T(), err, &pubNetErr)
+	assert.Equal(s.T(), "10.15.15.51/32", pubNetErr.network)
+	assert.ErrorIs(s.T(), err, lookupErr)
+	assert.EqualError(s.T(), err, "failed to locate IP on public network 10.15.15.51/32: "+lookupErr.Error())
+}
