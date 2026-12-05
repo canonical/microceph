@@ -56,8 +56,9 @@ using block devices or shared filesystems.
 Day-to-day operations
 ---------------------
 
-As your cluster runs, you'll need to change things: replace aging disks, move services between nodes,
-adjust logging, scale up or down, or take a node offline for maintenance without disrupting your users.
+As your cluster runs, you'll need to change things: replace aging disks, bring a stopped OSD back up,
+move services between nodes, adjust logging, scale up or down, or take a node offline for maintenance
+without disrupting your users.
 You'll also need to rotate TLS certificates periodically to keep secure connections to your object
 storage running.
 
@@ -67,6 +68,7 @@ storage running.
    change-log-level
    migrate-auto-services
    remove-disk
+   start-down-osd
    perform-cluster-maintenance
    rotate-rgw-tls-certificate
 
