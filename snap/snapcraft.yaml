@@ -301,6 +301,7 @@ parts:
       - libatomic1
       - python3-ceph-common # used by microceph-orch
       - python3-openssl # used by ceph-mgr-dashboard for SSL
+      - python3-onelogin-saml2 # used by ceph-mgr-dashboard for SAML2 SSO
 
     organize:
       sbin/: bin/
@@ -383,6 +384,10 @@ parts:
       - lib/*/libssh2.so*
       - lib/*/libwind.so*
       - lib/*/libxml2.so*
+      - lib/*/libxmlsec1.so*
+      - lib/*/libxmlsec1-openssl.so*
+      - lib/*/libxslt.so*
+      - lib/*/libexslt.so*
       - lib/python3
       - lib/python3.14
       - lib/*/rados-classes
