@@ -49,9 +49,9 @@ Enable RBD replication
 
 An operator can enable replication for a given rbd pool which is present at both clusters as
 
-.. code-block:: none
+.. code:: text
 
-   sudo microceph replication enable rbd pool_one --remote secondary_cluster 
+   sudo microceph replication enable rbd pool_one --remote secondary_cluster
 
 Here, pool_one is the name of the rbd pool and it is expected to be present at both the clusters.
 
@@ -60,9 +60,11 @@ Check RBD replication status
 
 The above command will enable replication for ALL the images inside pool_one, it can be checked as:
 
-.. code-block:: none
+.. terminal::
+   :copy:
 
    sudo microceph replication status rbd pool_one
+
    +------------------------+----------------------+
    |         SUMMARY        |        HEALTH        |
    +-------------+----------+-------------+--------+
@@ -84,9 +86,11 @@ List all RBD replication images
 
 An operator can list all the images that have replication (mirroring) enabled as follows:
 
-.. code-block:: none
+.. terminal::
+   :copy:
 
    sudo microceph replication list rbd
+
    +-----------+------------+------------+---------------------+
    | POOL NAME | IMAGE NAME | IS PRIMARY |  LAST LOCAL UPDATE  |
    +-----------+------------+------------+---------------------+
@@ -103,10 +107,18 @@ In some cases, it may be desired to disable replication. A single image ($pool/$
 a whole pool ($pool) can be disabled in a single command as follows:
 
 Disable Pool replication:
-.. code-block:: none
+
+.. code:: text
 
    sudo microceph replication disable rbd pool_one
+
+Check that pool_one no longer has images with replication enabled:
+
+.. terminal::
+   :copy:
+
    sudo microceph replication list rbd
+
    +-----------+------------+------------+---------------------+
    | POOL NAME | IMAGE NAME | IS PRIMARY |  LAST LOCAL UPDATE  |
    +-----------+------------+------------+---------------------+
@@ -115,10 +127,18 @@ Disable Pool replication:
    +-----------+------------+------------+---------------------+
 
 Disable Image replication:
-.. code-block:: none
+
+.. code:: text
 
    sudo microceph replication disable rbd pool_two/image_two
+
+Check that image_two in pool_two no longer has replication enabled:
+
+.. terminal::
+   :copy:
+
    sudo microceph replication list rbd
+
    +-----------+------------+------------+---------------------+
    | POOL NAME | IMAGE NAME | IS PRIMARY |  LAST LOCAL UPDATE  |
    +-----------+------------+------------+---------------------+
