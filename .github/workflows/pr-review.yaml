@@ -20,11 +20,11 @@ permissions:
   pull-requests: write
 jobs:
   review:
+    # Skip unrelated comments cheaply; the shared gate parses and authorizes the full command.
     if: >-
       github.event_name != 'issue_comment' ||
       (github.event.issue.pull_request &&
-       (github.event.comment.body == '/review' || startsWith(github.event.comment.body, '/review ') ||
-        github.event.comment.body == '/approve review' || startsWith(github.event.comment.body, '/approve review ')))
+       (contains(github.event.comment.body, '/review') || contains(github.event.comment.body, '/approve review')))
     uses: canonical/openstack-agentic-skills/.github/workflows/review.lock.yml@dfcdcfa891477da6909341bf9078e80e6e3291e1
     with:
       pr-number: ${{ inputs.pr-number }}
