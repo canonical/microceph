@@ -59,7 +59,9 @@ probe_endpoints() {
     # api.snapcraft.io answers 400 to info queries without the
     # device-series header, so the probe would never pass without it.
     check_endpoint snap-store "https://api.snapcraft.io/v2/snaps/info/lxd" -H "Snap-Device-Series: 16"
-    check_endpoint ubuntu-archive "http://archive.ubuntu.com/ubuntu/dists/"
+    # Fetch a release metadata file rather than a directory: the archive can
+    # deny directory listings (403) while APT still downloads normally.
+    check_endpoint ubuntu-archive "http://archive.ubuntu.com/ubuntu/dists/noble/InRelease"
     for extra in "$@"; do
         check_endpoint "${extra%%=*}" "${extra#*=}"
     done

@@ -2538,6 +2538,14 @@ def test_preflight_endpoints_match_the_runner_side_gate():
             assert header in script
 
 
+def test_preflight_archive_probe_fetches_a_file_not_a_directory_listing():
+    """The archive answers 403 to directory listings, so probing one blocks every run (#991)."""
+    archive = {name: url for name, url, _ in _mh.PREFLIGHT_ENDPOINTS}["ubuntu-archive"]
+    assert archive.endswith("/InRelease")
+    script = (Path(__file__).parents[2] / "scripts" / "preflight.sh").read_text()
+    assert "archive.ubuntu.com/ubuntu/dists/\"" not in script
+
+
 def test_preflight_endpoint_parses_name_equals_url():
     assert H._preflight_endpoint("ceph-ppa=https://ppa.example/ubuntu/dists/?a=b") == (
         "ceph-ppa", "https://ppa.example/ubuntu/dists/?a=b", (),
@@ -2616,7 +2624,7 @@ def test_probe_instance_network_missing_curl_is_a_harness_error_not_preflight(mo
 
 
 def test_probe_instance_network_recovers_and_reprobes_only_the_failed_endpoint(monkeypatch):
-    archive = "http://archive.ubuntu.com/ubuntu/dists/"
+    archive = "http://archive.ubuntu.com/ubuntu/dists/noble/InRelease"
     h, cap, calls, sleeps = _probe_harness(monkeypatch, lambda url, n: 1 if (url == archive and n < 3) else 0)
 
     h.probe_instance_network()
@@ -2639,7 +2647,7 @@ def test_probe_instance_network_outage_fails_with_preflight_annotation(monkeypat
     expected = (
         "PREFLIGHT: endpoint checks failed from container microceph-img-builder in outer VM vm1: "
         "snap-store (https://api.snapcraft.io/v2/snaps/info/lxd), "
-        "ubuntu-archive (http://archive.ubuntu.com/ubuntu/dists/)"
+        "ubuntu-archive (http://archive.ubuntu.com/ubuntu/dists/noble/InRelease)"
     )
     assert str(exc.value) == expected
     assert len(calls) == 3 * 2
@@ -2651,7 +2659,7 @@ def test_probe_instance_network_outage_fails_with_preflight_annotation(monkeypat
 
 
 def test_probe_instance_network_names_only_the_unreachable_endpoint(monkeypatch):
-    archive = "http://archive.ubuntu.com/ubuntu/dists/"
+    archive = "http://archive.ubuntu.com/ubuntu/dists/noble/InRelease"
     h, cap, _, _ = _probe_harness(monkeypatch, lambda url, n: 7 if url == archive else 0)
 
     with pytest.raises(AssertionError) as exc:
