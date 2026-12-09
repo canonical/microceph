@@ -114,9 +114,13 @@ func SendClientDeployToClusterMembers(ctx context.Context, s mcTypes.State, req 
 // SendRestartRequestToClusterMembers), so monitor restarts are interleaved with
 // quorum verification. Members whose daemon rotation already completed on a
 // previous attempt are told to no-op via the request's Skip list. The
-// coordinator handles its own daemons separately. Returns the names of the
-// members that completed during this call, also on error.
-func SendMemberAuthRotateToClusterMembers(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest) ([]string, error) {
+// coordinator handles its own daemons separately. onMemberCompleted, when set,
+// runs right after each member's acknowledgment so the caller can persist
+// per-member progress BEFORE the next member is contacted: a coordinator
+// interrupted mid-fan-out then resumes without re-requesting members that
+// already completed. Returns the names of the members that completed during
+// this call, also on error.
+func SendMemberAuthRotateToClusterMembers(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest, onMemberCompleted func(string)) ([]string, error) {
 	// Get a collection of clients to every other cluster member, with the notification user-agent set.
 	cluster, err := s.Connect().Cluster(false)
 	if err != nil {
@@ -131,6 +135,9 @@ func SendMemberAuthRotateToClusterMembers(ctx context.Context, s mcTypes.State, 
 		}
 		if resp.Hostname != "" {
 			completed = append(completed, resp.Hostname)
+			if onMemberCompleted != nil {
+				onMemberCompleted(resp.Hostname)
+			}
 		}
 	}
 

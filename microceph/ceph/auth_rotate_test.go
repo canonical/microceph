@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -327,6 +329,18 @@ func TestParseClientSessionsAndCompatibility(t *testing.T) {
 	sessions = parseClientSessions(`[{"response": [{"name": "client.rgw", "entity_name": "client.rgw", "con_features_release": "squid", "con_features": 1, "remote_host": "node1", "open": true}]}]`)
 	require.Len(t, sessions, 1)
 	assert.Equal(t, "client.rgw", sessions[0].EntityName)
+
+	// socket_addr.addr (the connection's peer address, always populated by
+	// the mon) is captured and normalized to the bare IP: the uptake check
+	// ties a fresh session to the member its daemon runs on.
+	sessions = parseClientSessions(`[{"name": "client.rgw", "entity_name": "client.rgw", "open": true, "authenticated": true, "global_id": 42, "socket_addr": {"type": "v2", "addr": "192.0.2.10:0", "nonce": 7}}]`)
+	require.Len(t, sessions, 1)
+	assert.Equal(t, "192.0.2.10", sessions[0].SourceAddr)
+	// A missing or unparsable socket_addr normalizes to empty (matches no
+	// local address, failing closed).
+	sessions = parseClientSessions(`[{"name": "client.rgw", "entity_name": "client.rgw", "open": true, "authenticated": true, "global_id": 42}]`)
+	require.Len(t, sessions, 1)
+	assert.Equal(t, "", sessions[0].SourceAddr)
 }
 
 func TestResolveTargetKeyType(t *testing.T) {
@@ -1040,7 +1054,7 @@ func TestRotateDaemonsCoordinator(t *testing.T) {
 		assert.Equal(t, "mon.", entity)
 		return "[mon.]\n\tkey = MONKEY==\n", nil
 	}
-	sendMemberAuthRotateFunc = func(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest) ([]string, error) {
+	sendMemberAuthRotateFunc = func(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest, onMemberCompleted func(string)) ([]string, error) {
 		fanOutRequests = append(fanOutRequests, req)
 		return []string{"node-b"}, nil
 	}
@@ -1053,7 +1067,7 @@ func TestRotateDaemonsCoordinator(t *testing.T) {
 	//    and the skip list, local member handler receives the same keyring, and
 	//    progress records both members.
 	progress := &AuthRotationProgress{}
-	err := RotateDaemons(context.Background(), state, "aes256k", progress)
+	err := RotateDaemons(context.Background(), state, "aes256k", progress, nil)
 	require.NoError(t, err)
 	assert.True(t, monKeyringRotated)
 	assert.False(t, monKeyringFetched)
@@ -1071,7 +1085,7 @@ func TestRotateDaemonsCoordinator(t *testing.T) {
 	rotateMonKeyAuthFunc = func(ctx context.Context, keyType string) (string, error) {
 		return "", fmt.Errorf("mon rotate failed")
 	}
-	err = RotateDaemons(context.Background(), state, "aes256k", &AuthRotationProgress{})
+	err = RotateDaemons(context.Background(), state, "aes256k", &AuthRotationProgress{}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "monitor key rotation failed")
 	assert.Empty(t, fanOutRequests)
@@ -1081,12 +1095,12 @@ func TestRotateDaemonsCoordinator(t *testing.T) {
 	rotateMonKeyAuthFunc = func(ctx context.Context, keyType string) (string, error) {
 		return "[mon.]\n\tkey = MONKEY==\n", nil
 	}
-	sendMemberAuthRotateFunc = func(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest) ([]string, error) {
+	sendMemberAuthRotateFunc = func(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest, onMemberCompleted func(string)) ([]string, error) {
 		return []string{"node-b"}, fmt.Errorf("member unreachable")
 	}
 	memberCalls = nil
 	progress = &AuthRotationProgress{}
-	err = RotateDaemons(context.Background(), state, "aes256k", progress)
+	err = RotateDaemons(context.Background(), state, "aes256k", progress, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "remote member daemon rotation failed")
 	assert.Empty(t, memberCalls)
@@ -1098,12 +1112,12 @@ func TestRotateDaemonsCoordinator(t *testing.T) {
 	monKeyringRotated = false
 	fanOutRequests = nil
 	memberCalls = nil
-	sendMemberAuthRotateFunc = func(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest) ([]string, error) {
+	sendMemberAuthRotateFunc = func(ctx context.Context, s mcTypes.State, req types.MemberAuthRotateRequest, onMemberCompleted func(string)) ([]string, error) {
 		fanOutRequests = append(fanOutRequests, req)
 		return []string{}, nil
 	}
 	progress = &AuthRotationProgress{MonRotated: true, RotatedMembers: []string{"node-b", "node-a"}}
-	err = RotateDaemons(context.Background(), state, "aes256k", progress)
+	err = RotateDaemons(context.Background(), state, "aes256k", progress, nil)
 	require.NoError(t, err)
 	assert.False(t, monKeyringRotated)
 	assert.True(t, monKeyringFetched)
@@ -1118,20 +1132,31 @@ func TestActivateAndCheck(t *testing.T) {
 		getAuthHealthWarningsFunc = origHealth
 	}()
 
-	// 1. Warnings cleared: the stage passes.
+	// 1. Warnings cleared: the stage passes for either target.
 	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
 		return AuthHealthWarnings{InsecureServiceKeyType: false}, nil
 	}
-	err := ActivateAndCheck(context.Background())
+	err := ActivateAndCheck(context.Background(), "aes256k")
+	require.NoError(t, err)
+	err = ActivateAndCheck(context.Background(), "aes")
 	require.NoError(t, err)
 
-	// 2. AUTH_INSECURE_SERVICE_KEY_TYPE remaining active fails the stage.
+	// 2. AUTH_INSECURE_SERVICE_KEY_TYPE remaining active fails an aes256k run:
+	//    a service daemon kept an insecure key.
 	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
 		return AuthHealthWarnings{InsecureServiceKeyType: true, InsecureServiceDetails: []string{"entity osd.1 using insecure key type: aes"}}, nil
 	}
-	err = ActivateAndCheck(context.Background())
+	err = ActivateAndCheck(context.Background(), "aes256k")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "AUTH_INSECURE_SERVICE_KEY_TYPE remains active")
+
+	// 3. The same warning is the EXPECTED state of an aes run on a cluster
+	//    whose auth_service_cipher still requires aes256k: the service keys
+	//    were just rotated to aes and only the next stage switches the
+	//    required cipher. The stage must not fail an authorized legacy run
+	//    after the keys already changed (the reviewer scenario).
+	err = ActivateAndCheck(context.Background(), "aes")
+	require.NoError(t, err, "an aes target legitimately raises AUTH_INSECURE_SERVICE_KEY_TYPE until auth_service_cipher switches")
 }
 
 func TestSwitchServiceAuthentication(t *testing.T) {
@@ -1527,6 +1552,12 @@ func TestNormalizeAndManagedClient(t *testing.T) {
 	assert.True(t, IsMicroCephManagedClient("client.cephfs-mirror.node1"))
 	assert.True(t, IsMicroCephManagedClient("client.nfs.foo.node-a"))
 	assert.True(t, IsMicroCephManagedClient("client.bootstrap-osd"))
+	assert.True(t, IsMicroCephManagedClient("client.bootstrap-rbd-mirror"))
+
+	// The client.bootstrap- prefix is NOT reserved: Ceph lets operators
+	// create under it, and their keys are held outside MicroCeph's control.
+	assert.False(t, IsMicroCephManagedClient("client.bootstrap-backup"))
+	assert.False(t, IsMicroCephManagedClient("client.bootstrap-custom"))
 
 	// Cross-site credentials: the entity exists in this cluster's auth DB, but
 	// the key is held by the peer (cluster export) or the remote site's
@@ -1661,45 +1692,70 @@ func TestConfirmEntitySessionUptake(t *testing.T) {
 
 	entity := "client.radosgw.gateway"
 	preReload := map[uint64]bool{4100: true}
+	local := map[string]bool{"192.0.2.10": true}
 
-	// 1. A freshly authenticated session (new global ID) confirms
-	//    immediately; the stale pre-reload entry alongside it does not.
+	// 1. A freshly authenticated session (new global ID) from a local
+	//    address confirms immediately; the stale pre-reload entry alongside
+	//    it does not.
 	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
 		return []ClientSessionInfo{
-			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100},
-			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4101},
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100, SourceAddr: "192.0.2.10"},
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4101, SourceAddr: "192.0.2.10"},
 		}, nil
 	}
-	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload))
+	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload, local))
 
 	// 2. Only stale or foreign sessions: never confirms.
 	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
 		return []ClientSessionInfo{
-			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100},
-			{EntityName: "client.other", Open: true, Authenticated: true, GlobalID: 4200},
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100, SourceAddr: "192.0.2.10"},
+			{EntityName: "client.other", Open: true, Authenticated: true, GlobalID: 4200, SourceAddr: "192.0.2.10"},
 		}, nil
 	}
-	err := confirmEntitySessionUptake(context.Background(), entity, preReload)
+	err := confirmEntitySessionUptake(context.Background(), entity, preReload, local)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "did not establish an authenticated session")
+
+	// 2b. The reviewer scenario: the gateways share the entity, and ONLY the
+	//     other member's gateway minted a fresh session. Its new global ID
+	//     must not confirm THIS member's activation — the source address
+	//     ties the session to the member its daemon runs on.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100, SourceAddr: "192.0.2.10"},
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4101, SourceAddr: "192.0.2.11"},
+		}, nil
+	}
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload, local)
+	require.Error(t, err, "a fresh session from another member must not confirm local uptake")
+	assert.Contains(t, err.Error(), "from a local address")
+
+	// 2c. A session without a parsable source address fails closed.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		return []ClientSessionInfo{
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4101},
+		}, nil
+	}
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload, local)
+	require.Error(t, err)
 
 	// 3. A session that has not completed the cephx handshake
 	//    (authenticated=false) proves nothing about credential validity.
 	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
 		return []ClientSessionInfo{
-			{EntityName: entity, Open: true, Authenticated: false, GlobalID: 4101},
+			{EntityName: entity, Open: true, Authenticated: false, GlobalID: 4101, SourceAddr: "192.0.2.10"},
 		}, nil
 	}
-	err = confirmEntitySessionUptake(context.Background(), entity, preReload)
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload, local)
 	require.Error(t, err)
 
 	// 4. A closed session does not count either.
 	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
 		return []ClientSessionInfo{
-			{EntityName: entity, Open: false, Authenticated: true, GlobalID: 4101},
+			{EntityName: entity, Open: false, Authenticated: true, GlobalID: 4101, SourceAddr: "192.0.2.10"},
 		}, nil
 	}
-	err = confirmEntitySessionUptake(context.Background(), entity, preReload)
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload, local)
 	require.Error(t, err)
 
 	// 5. Daemon boot lag: the new session appearing after a few polls still
@@ -1708,11 +1764,11 @@ func TestConfirmEntitySessionUptake(t *testing.T) {
 	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
 		calls++
 		if calls < 3 {
-			return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100}}, nil
+			return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100, SourceAddr: "192.0.2.10"}}, nil
 		}
-		return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4102}}, nil
+		return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4102, SourceAddr: "192.0.2.10"}}, nil
 	}
-	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload))
+	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload, local))
 	assert.Equal(t, 3, calls)
 
 	// 6. Transient query errors (mon election blips) are retried.
@@ -1722,16 +1778,16 @@ func TestConfirmEntitySessionUptake(t *testing.T) {
 		if calls < 2 {
 			return nil, fmt.Errorf("mon is electing")
 		}
-		return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4103}}, nil
+		return []ClientSessionInfo{{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4103, SourceAddr: "192.0.2.10"}}, nil
 	}
-	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload))
+	require.NoError(t, confirmEntitySessionUptake(context.Background(), entity, preReload, local))
 
 	// 7. Persistent query errors surface the last observation after the
 	//    deadline.
 	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
 		return nil, fmt.Errorf("all mons unreachable")
 	}
-	err = confirmEntitySessionUptake(context.Background(), entity, preReload)
+	err = confirmEntitySessionUptake(context.Background(), entity, preReload, local)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "session query failed")
 }
@@ -1856,11 +1912,19 @@ func TestRotateSingleClientKey(t *testing.T) {
 	restartTimeReadErr := error(nil)
 	// The monitor session list backs the post-reload uptake confirmation:
 	// each successful reload mints a fresh global ID, so the pre-reload
-	// snapshot's ID can never confirm uptake (a lingering stale entry).
+	// snapshot's ID can never confirm uptake (a lingering stale entry). The
+	// session comes from one of this member's own addresses: the check ties
+	// it to the reloaded daemon, not to another member's gateway sharing
+	// the credential.
+	origLocalAddrs := localIPAddrsFunc
+	defer func() { localIPAddrsFunc = origLocalAddrs }()
+	localIPAddrsFunc = func() (map[string]bool, error) {
+		return map[string]bool{"192.0.2.10": true}, nil
+	}
 	sessionGlobalID := uint64(4100)
 	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
 		return []ClientSessionInfo{
-			{EntityName: "client.radosgw.gateway", Open: true, Authenticated: true, GlobalID: sessionGlobalID},
+			{EntityName: "client.radosgw.gateway", Open: true, Authenticated: true, GlobalID: sessionGlobalID, SourceAddr: "192.0.2.10"},
 		}, nil
 	}
 	snapCheckActiveFunc = func(service string) error {
@@ -2149,7 +2213,7 @@ func TestRotateManagedClientsPipeline(t *testing.T) {
 		return nil, nil
 	}
 
-	res, err := RotateManagedClients(context.Background(), nil, "aes256k", nil)
+	res, err := RotateManagedClients(context.Background(), nil, "aes256k", nil, nil)
 	require.NoError(t, err)
 	assert.False(t, res.HasBlockers)
 	assert.Len(t, res.RotatedClients, 2)
@@ -2163,7 +2227,7 @@ func TestRotateManagedClientsPipeline(t *testing.T) {
 			{EntityName: "client.cinder", EntityType: "client", KeyType: "aes"},
 		}, nil
 	}
-	res, err = RotateManagedClients(context.Background(), nil, "aes256k", nil)
+	res, err = RotateManagedClients(context.Background(), nil, "aes256k", nil, nil)
 	require.NoError(t, err)
 	assert.True(t, res.HasBlockers)
 	assert.Equal(t, []string{"client.cinder"}, res.UnmanagedClients)
@@ -2176,7 +2240,7 @@ func TestRotateManagedClientsPipeline(t *testing.T) {
 			{EntityName: "client.cinder", EntityType: "client", KeyType: "aes256k"},
 		}, nil
 	}
-	res, err = RotateManagedClients(context.Background(), nil, "aes256k", nil)
+	res, err = RotateManagedClients(context.Background(), nil, "aes256k", nil, nil)
 	require.NoError(t, err)
 	assert.False(t, res.HasBlockers)
 	assert.Empty(t, res.UnmanagedClients)
@@ -2194,7 +2258,7 @@ func TestRotateManagedClientsPipeline(t *testing.T) {
 			{EntityName: "client.radosgw.gateway", EntityType: "client", KeyType: "aes"},
 		}, nil
 	}
-	res, err = RotateManagedClients(context.Background(), nil, "aes256k", nil)
+	res, err = RotateManagedClients(context.Background(), nil, "aes256k", nil, nil)
 	require.NoError(t, err)
 	assert.False(t, res.HasBlockers, "session compatibility must not gate rotation")
 	assert.Equal(t, []string{"client.radosgw.gateway"}, res.RotatedClients)
@@ -2211,7 +2275,7 @@ func TestRotateManagedClientsPipeline(t *testing.T) {
 		}, nil
 	}
 	progress := &AuthRotationProgress{RotatedClients: []string{"client.radosgw.gateway"}}
-	res, err = RotateManagedClients(context.Background(), nil, "aes256k", progress)
+	res, err = RotateManagedClients(context.Background(), nil, "aes256k", progress, nil)
 	require.NoError(t, err)
 	assert.False(t, res.HasBlockers)
 	assert.Equal(t, []string{"client.rbd-mirror.node1"}, res.RotatedClients)
@@ -2441,11 +2505,11 @@ func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 		stages = append(stages, "prepare_auth")
 		return nil
 	}
-	rotateDaemonsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress) error {
+	rotateDaemonsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress, checkpoint func()) error {
 		stages = append(stages, "rotate_daemons")
 		return nil
 	}
-	activateAndCheckFunc = func(ctx context.Context) error {
+	activateAndCheckFunc = func(ctx context.Context, targetKeyType string) error {
 		stages = append(stages, "activate_and_check")
 		return nil
 	}
@@ -2467,7 +2531,7 @@ func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 	}
 
 	// 1. Success case without blockers
-	rotateManagedClientsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress) (ClientRotationResult, error) {
+	rotateManagedClientsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress, checkpoint func()) (ClientRotationResult, error) {
 		stages = append(stages, "rotate_clients")
 		return ClientRotationResult{HasBlockers: false, RotatedClients: []string{"client.rgw"}}, nil
 	}
@@ -2483,7 +2547,7 @@ func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 
 	// 2. Blocked case (unmanaged client present)
 	stages = nil
-	rotateManagedClientsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress) (ClientRotationResult, error) {
+	rotateManagedClientsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress, checkpoint func()) (ClientRotationResult, error) {
 		stages = append(stages, "rotate_clients")
 		return ClientRotationResult{
 			HasBlockers:    true,
@@ -2769,6 +2833,232 @@ func TestExecuteAuthRotationFullRequiresKeyType(t *testing.T) {
 	assert.Equal(t, []string{"aes"}, checkCipherCalls)
 }
 
+// A validation failure after the lock was taken must release it — with the
+// database logger retained on the release's detached context — so the
+// operator can correct the command immediately instead of being refused as
+// "in progress" until the lease expires (reviewer contract: the record
+// stays idle AND unlocked, and the corrected command is accepted at once).
+// The sqlite adapter enforces microcluster's logger contract, so a release
+// on a bare background context fails here exactly as it did in production.
+func TestExecuteAuthRotationValidationFailureReleasesLock(t *testing.T) {
+	origPipeline := runAuthRotationPipelineFunc
+	defer func() { runAuthRotationPipelineFunc = origPipeline }()
+
+	// Hold the accepted rotation's detached worker inside the stub until the
+	// test is done, then wait for it to finish: a worker that outlives the
+	// test would run the restored real pipeline against another test's mocks.
+	pipelineGate := make(chan struct{})
+	runAuthRotationPipelineFunc = func(ctx context.Context, s interfaces.StateInterface, rec *database.AuthRotationRecord, targetKeyType string, lockToken func() int64) (*database.AuthRotationRecord, error) {
+		<-pipelineGate
+		return rec, nil
+	}
+
+	db := newAuthRotationSQLiteDB(t)
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: &sqliteTxAdapter{db: db}}}
+	ctx := mcTypes.ContextWithLogger(context.Background())
+
+	// 1. The bare full rotation is refused by the missing-key-type
+	//    validation, AFTER the lock was acquired.
+	rec, err := ExecuteAuthRotation(ctx, state, "", "")
+	require.Error(t, err)
+	assert.Nil(t, rec)
+	assert.Contains(t, err.Error(), "--key-type is required for a full rotation")
+	assert.NotContains(t, err.Error(), "failed to release the rotation lock")
+
+	// 2. The refusal left the record idle AND unlocked: a release that
+	//    silently failed (no logger on its context) would leave the token
+	//    held here.
+	var lockToken int64
+	var recState string
+	err = db.QueryRow("SELECT state, apply_lock_token FROM auth_rotation WHERE id = 1").Scan(&recState, &lockToken)
+	require.NoError(t, err)
+	assert.Equal(t, database.AuthRotationStateIdle, recState)
+	assert.Zero(t, lockToken, "a rejected command must not hold the rotation lock")
+
+	// 3. The corrected command is accepted immediately — not refused as
+	//    "another auth rotation operation is currently in progress".
+	rec, err = ExecuteAuthRotation(ctx, state, "aes256k", "")
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	assert.Equal(t, "aes256k", rec.TargetKeyType)
+	assert.Equal(t, database.AuthRotationStateInProgress, rec.State)
+
+	// Let the detached worker complete and wait for its final lock release,
+	// so no goroutine escapes the test.
+	close(pipelineGate)
+	require.Eventually(t, func() bool {
+		var tok int64
+		err := db.QueryRow("SELECT apply_lock_token FROM auth_rotation WHERE id = 1").Scan(&tok)
+		return err == nil && tok == 0
+	}, 10*time.Second, 10*time.Millisecond, "the detached worker must finish and release its lock inside the test")
+}
+
+// Fakes for the member-RPC boundary: the production fan-out and pipeline
+// run for real, only the per-member request/response stands in for another
+// node's daemon operations and acknowledgment.
+type rotateTestConnector struct {
+	mcTypes.Connector
+	members mcTypes.Clients
+}
+
+func (c rotateTestConnector) Cluster(bool) (mcTypes.Clients, error) {
+	return c.members, nil
+}
+
+type rotateTestMember struct {
+	mcTypes.Client
+	t        *testing.T
+	name     string
+	restarts int
+	before   func() error
+}
+
+func (m *rotateTestMember) Query(_ context.Context, method string, prefix mcTypes.EndpointPrefix, path *url.URL, in any, out any) error {
+	m.t.Helper()
+	req, ok := in.(*types.MemberAuthRotateRequest)
+	require.True(m.t, ok, "expected a per-member daemon rotation request")
+	if !slices.Contains(req.Skip, m.name) {
+		if m.before != nil {
+			if err := m.before(); err != nil {
+				return err
+			}
+		}
+		m.restarts++
+	}
+	resp, ok := out.(*types.MemberAuthRotateResponse)
+	require.True(m.t, ok, "expected a per-member daemon rotation response")
+	resp.Hostname = m.name
+	return nil
+}
+
+// Resume qualification (the reviewer scenario): an acknowledged member must
+// not be re-requested when the coordinator resumes — whether the first
+// attempt ended with an ordinary member error or was interrupted mid-RPC
+// with no error return at all. The latter used to lose every in-stage
+// acknowledgment: progress was persisted only at stage end or on failure.
+func TestResumeSkipsAcknowledgedMemberAfterInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		interrupt bool
+	}{
+		{name: "member_error"},
+		{name: "coordinator_interruption", interrupt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SNAP_COMMON", t.TempDir()) // No daemons or keyrings on the coordinator.
+			ctx := mcTypes.ContextWithLogger(context.Background())
+			db := &sqliteTxAdapter{db: newAuthRotationSQLiteDB(t)}
+
+			origGetKeyring := getEntityKeyringFunc
+			origHealth := getAuthHealthWarningsFunc
+			defer func() {
+				getEntityKeyringFunc = origGetKeyring
+				getAuthHealthWarningsFunc = origHealth
+			}()
+			getEntityKeyringFunc = func(ctx context.Context, entity string) (string, error) {
+				return "[mon.]\n", nil
+			}
+			// Stop the resumed run at the next stage; the daemon fan-out is
+			// the behavior under test, not client rotation or cipher policy.
+			activationUnavailable := fmt.Errorf("fixture ends at daemon activation check")
+			getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
+				return AuthHealthWarnings{}, activationUnavailable
+			}
+
+			initialToken := time.Unix(1700000000, 0).UnixNano()
+			first := &database.AuthRotationRecord{
+				State:         database.AuthRotationStateInProgress,
+				Stage:         database.AuthRotationStageRotateDaemons,
+				TargetKeyType: "aes256k",
+				StepProgress:  (&AuthRotationProgress{MonRotated: true}).String(),
+			}
+			err := db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				claimed, err := database.TryAcquireAuthRotationLock(ctx, tx, initialToken, initialToken-int64(authRotationLockLease))
+				if err != nil {
+					return err
+				}
+				if !claimed {
+					return fmt.Errorf("fixture could not acquire the rotation lease")
+				}
+				return database.SetAuthRotation(ctx, tx, *first)
+			})
+			require.NoError(t, err)
+
+			b := &rotateTestMember{t: t, name: "node-b"}
+			c := &rotateTestMember{t: t, name: "node-c"}
+			connector := rotateTestConnector{members: mcTypes.Clients{b, c}}
+			firstState := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: db, ConnectorObj: connector}}
+			memberFailure := fmt.Errorf("fixture member RPC returned an error")
+			interruption := fmt.Errorf("fixture interrupted the coordinator during node-c RPC")
+			c.before = func() error {
+				require.Equal(t, 1, b.restarts, "node-b must have completed before the node-c RPC begins")
+				if tc.interrupt {
+					// Unwind the real fan-out and pipeline without a returned
+					// stage error (runs Go defers; not an OS crash).
+					panic(interruption)
+				}
+				return memberFailure
+			}
+			firstAttempt := func() error {
+				_, err := runAuthRotationPipeline(ctx, firstState, first, first.TargetKeyType, func() int64 { return initialToken })
+				return err
+			}
+			if tc.interrupt {
+				require.PanicsWithValue(t, interruption, func() { _ = firstAttempt() })
+			} else {
+				require.ErrorIs(t, firstAttempt(), memberFailure)
+			}
+			require.Equal(t, 1, b.restarts)
+			require.Zero(t, c.restarts)
+
+			// Resume from the singleton record with a fresh lock token,
+			// advancing the lease cutoff instead of waiting.
+			resumeToken := initialToken + int64(authRotationLockLease+time.Second)
+			storedState := database.AuthRotationStateFailed
+			if tc.interrupt {
+				storedState = database.AuthRotationStateInProgress
+			}
+			var stored, resumed *database.AuthRotationRecord
+			var resuming bool
+			err = db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				if !tc.interrupt {
+					released, err := database.ReleaseAuthRotationLock(ctx, tx, initialToken)
+					if err != nil {
+						return err
+					}
+					if !released {
+						return fmt.Errorf("fixture could not release the first attempt's lease")
+					}
+				}
+				claimed, err := database.TryAcquireAuthRotationLock(ctx, tx, resumeToken, resumeToken-int64(authRotationLockLease))
+				if err != nil {
+					return err
+				}
+				if !claimed {
+					return fmt.Errorf("fixture could not acquire the resume lease")
+				}
+				stored, err = database.GetAuthRotation(ctx, tx)
+				if err != nil {
+					return err
+				}
+				resumed, resuming, err = database.InitOrResumeAuthRotation(ctx, tx, "aes256k", "")
+				return err
+			})
+			require.NoError(t, err)
+			require.True(t, resuming)
+			require.Equal(t, storedState, stored.State)
+			require.Equal(t, database.AuthRotationStageRotateDaemons, stored.Stage)
+
+			c.before = nil
+			resumeState := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: db, ConnectorObj: connector}}
+			_, err = runAuthRotationPipeline(ctx, resumeState, resumed, resumed.TargetKeyType, func() int64 { return resumeToken })
+			require.ErrorIs(t, err, activationUnavailable)
+			assert.Equal(t, 1, c.restarts, "resume must rotate the unfinished member")
+			assert.Equal(t, 1, b.restarts, "resume must not re-request the acknowledged member")
+		})
+	}
+}
+
 func TestRunAuthRotationPipelineResume(t *testing.T) {
 	origReadiness := checkAuthRotationReadinessFunc
 	origPrepare := prepareAuthRotationFunc
@@ -2802,11 +3092,11 @@ func TestRunAuthRotationPipelineResume(t *testing.T) {
 		stages = append(stages, "prepare_auth")
 		return nil
 	}
-	rotateDaemonsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress) error {
+	rotateDaemonsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress, checkpoint func()) error {
 		stages = append(stages, "rotate_daemons")
 		return nil
 	}
-	activateAndCheckFunc = func(ctx context.Context) error {
+	activateAndCheckFunc = func(ctx context.Context, targetKeyType string) error {
 		stages = append(stages, "activate_and_check")
 		return nil
 	}
@@ -2832,7 +3122,7 @@ func TestRunAuthRotationPipelineResume(t *testing.T) {
 			{EntityName: "client.rbd-mirror.node1", EntityType: "client", KeyType: "aes"},
 		}, nil
 	}
-	rotateManagedClientsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress) (ClientRotationResult, error) {
+	rotateManagedClientsFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress, checkpoint func()) (ClientRotationResult, error) {
 		stages = append(stages, "rotate_clients")
 		assert.NotNil(t, progress)
 		assert.True(t, progress.MonRotated)
@@ -3698,6 +3988,154 @@ func TestMemberConsumesEntity(t *testing.T) {
 	assert.True(t, memberConsumesEntity(context.Background(), nil, "node-x", "client.radosgw.gateway"))
 }
 
+func TestRotateManagedClientsNFSExportClassification(t *testing.T) {
+	origDumpKeys := dumpAuthKeysFunc
+	origInspect := inspectClientSessionAdvisoriesFunc
+	origRotateSingle := rotateSingleClientKeyFunc
+	origGetServices := getServicesFunc
+	defer func() {
+		dumpAuthKeysFunc = origDumpKeys
+		inspectClientSessionAdvisoriesFunc = origInspect
+		rotateSingleClientKeyFunc = origRotateSingle
+		getServicesFunc = origGetServices
+	}()
+
+	rotated := []string{}
+	rotateSingleClientKeyFunc = func(ctx context.Context, s interfaces.StateInterface, clientName string, targetKeyType string) error {
+		rotated = append(rotated, clientName)
+		return nil
+	}
+	inspectClientSessionAdvisoriesFunc = func(ctx context.Context, targetKeyType string) (map[string]string, error) {
+		return nil, nil
+	}
+
+	// The NFS placement lives on node-a only.
+	getServicesFunc = func(ctx context.Context, tx *sql.Tx, filters ...database.ServiceFilter) ([]database.Service, error) {
+		return []database.Service{{Member: "node-a", Service: "nfs"}}, nil
+	}
+	state := &mocks.StateInterface{}
+	mockDB := &mocks.MockDB{TxFn: func(ctx context.Context, f func(context.Context, *sql.Tx) error) error {
+		return f(ctx, &sql.Tx{})
+	}}
+	state.On("ClusterState").Return(&mocks.MockState{ClusterName: "node-a", DBObj: mockDB}).Maybe()
+
+	// 'ceph nfs export create cephfs' creates export credentials named
+	// client.nfs.<cluster-id>.<fs-name>.<hash>: the trailing component is the
+	// export hash, not the NFS server's member name. They must be reported as
+	// unmanaged (manual rotation), never rotated through a member named after
+	// the hash.
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{
+			{EntityName: "client.nfs.review-cluster.node-a", EntityType: "client", KeyType: "aes"},
+			{EntityName: "client.nfs.review-cluster.export-vol.deadbeef", EntityType: "client", KeyType: "aes"},
+			{EntityName: "client.nfs.review-cluster.export-vol.cafebabe", EntityType: "client", KeyType: "aes256k"},
+		}, nil
+	}
+
+	res, err := RotateManagedClients(context.Background(), state, "aes256k", nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"client.nfs.review-cluster.node-a"}, rotated,
+		"the server placement credential is managed and rotates")
+	assert.True(t, res.HasBlockers)
+	assert.Equal(t, []string{"client.nfs.review-cluster.export-vol.deadbeef"}, res.UnmanagedClients,
+		"the legacy export credential blocks by name; the one already on the target cipher is skipped silently")
+	assert.Contains(t, res.BlockerMessage, "Unmanaged credentials must be rotated manually")
+	assert.Contains(t, res.BlockerMessage, "client.nfs.review-cluster.export-vol.deadbeef")
+	assert.NotContains(t, res.BlockerMessage, "cafebabe")
+
+	// Without cluster state the name-only classification is preserved: every
+	// client.nfs.* entity stays managed (unit-test contract).
+	rotated = nil
+	res, err = RotateManagedClients(context.Background(), nil, "aes256k", nil, nil)
+	require.NoError(t, err)
+	assert.False(t, res.HasBlockers)
+	assert.Len(t, rotated, 3)
+}
+
+func TestRotateManagedClientsBootstrapClassification(t *testing.T) {
+	origDumpKeys := dumpAuthKeysFunc
+	origInspect := inspectClientSessionAdvisoriesFunc
+	origRotateSingle := rotateSingleClientKeyFunc
+	defer func() {
+		dumpAuthKeysFunc = origDumpKeys
+		inspectClientSessionAdvisoriesFunc = origInspect
+		rotateSingleClientKeyFunc = origRotateSingle
+	}()
+
+	rotated := []string{}
+	rotateSingleClientKeyFunc = func(ctx context.Context, s interfaces.StateInterface, clientName string, targetKeyType string) error {
+		rotated = append(rotated, clientName)
+		return nil
+	}
+	inspectClientSessionAdvisoriesFunc = func(ctx context.Context, targetKeyType string) (map[string]string, error) {
+		return nil, nil
+	}
+
+	// Ceph's built-in bootstrap identities rotate (the cipher migration must
+	// cover them; nothing holds their keys). An operator-created identity
+	// under the same prefix — its key saved to a keyring MicroCeph cannot
+	// update — must be reported for manual rotation, never silently
+	// replaced (the reviewer scenario: rotating it invalidated the
+	// operator's saved keyring).
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{
+			{EntityName: "client.bootstrap-osd", EntityType: "client", KeyType: "aes"},
+			{EntityName: "client.bootstrap-rbd-mirror", EntityType: "client", KeyType: "aes"},
+			{EntityName: "client.bootstrap-backup", EntityType: "client", KeyType: "aes"},
+		}, nil
+	}
+
+	res, err := RotateManagedClients(context.Background(), nil, "aes256k", nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"client.bootstrap-osd", "client.bootstrap-rbd-mirror"}, rotated)
+	assert.True(t, res.HasBlockers)
+	assert.Equal(t, []string{"client.bootstrap-backup"}, res.UnmanagedClients)
+	assert.Contains(t, res.BlockerMessage, "Unmanaged credentials must be rotated manually")
+	assert.Contains(t, res.BlockerMessage, "client.bootstrap-backup")
+}
+
+func TestValidateSingleClientTargetNFSExportCredential(t *testing.T) {
+	origDumpKeys := dumpAuthKeysFunc
+	origGetServices := getServicesFunc
+	defer func() {
+		dumpAuthKeysFunc = origDumpKeys
+		getServicesFunc = origGetServices
+	}()
+
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return []AuthKeyEntry{
+			{EntityName: "client.nfs.review-cluster.node-a", EntityType: "client", KeyType: "aes"},
+			{EntityName: "client.nfs.review-cluster.export-vol.deadbeef", EntityType: "client", KeyType: "aes"},
+			{EntityName: "client.nfs.review-cluster.node-gone", EntityType: "client", KeyType: "aes"},
+		}, nil
+	}
+	getServicesFunc = func(ctx context.Context, tx *sql.Tx, filters ...database.ServiceFilter) ([]database.Service, error) {
+		return []database.Service{{Member: "node-a", Service: "nfs"}}, nil
+	}
+	state := &mocks.StateInterface{}
+	mockDB := &mocks.MockDB{TxFn: func(ctx context.Context, f func(context.Context, *sql.Tx) error) error {
+		return f(ctx, &sql.Tx{})
+	}}
+	state.On("ClusterState").Return(&mocks.MockState{ClusterName: "node-a", DBObj: mockDB}).Maybe()
+
+	// The server placement credential of a running NFS service is valid.
+	entry, err := validateSingleClientTarget(context.Background(), state, "client.nfs.review-cluster.node-a")
+	require.NoError(t, err)
+	assert.Equal(t, "client.nfs.review-cluster.node-a", entry.EntityName)
+
+	// The export credential names no member and must be refused as unmanaged
+	// instead of demanding deployment from a member named after the hash.
+	_, err = validateSingleClientTarget(context.Background(), state, "client.nfs.review-cluster.export-vol.deadbeef")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not managed by MicroCeph")
+	assert.Contains(t, err.Error(), "must be rotated manually")
+
+	// A server credential whose placement no longer exists is unmanaged too.
+	_, err = validateSingleClientTarget(context.Background(), state, "client.nfs.review-cluster.node-gone")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not managed by MicroCeph")
+}
+
 func TestDeployClientKeyringsOwnership(t *testing.T) {
 	// Sandbox the snap paths.
 	tmpDir := t.TempDir()
@@ -3749,6 +4187,84 @@ func TestDeployClientKeyringsOwnership(t *testing.T) {
 	content, err = os.ReadFile(ganeshaKeyring)
 	require.NoError(t, err)
 	assert.Contains(t, string(content), secret)
+}
+
+// The reviewer scenario end-to-end on the real local activation path: the
+// gateways share client.radosgw.gateway, and only the OTHER member's gateway
+// opened a new session after the reload. The fresh global ID alone must not
+// confirm this member's activation — the session's source address ties it to
+// the member its daemon runs on.
+func TestDeployClientKeyringsActivationRequiresLocalSession(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("SNAP_COMMON", tmpDir)
+	t.Setenv("SNAP_DATA", filepath.Join(tmpDir, "current"))
+
+	origSessions := getClientSessionsFunc
+	origRestart := snapRestartFunc
+	origCheckActive := snapCheckActiveFunc
+	origLocalAddrs := localIPAddrsFunc
+	origTimeout := sessionUptakeTimeout
+	origInterval := sessionUptakePollInterval
+	defer func() {
+		getClientSessionsFunc = origSessions
+		snapRestartFunc = origRestart
+		snapCheckActiveFunc = origCheckActive
+		localIPAddrsFunc = origLocalAddrs
+		sessionUptakeTimeout = origTimeout
+		sessionUptakePollInterval = origInterval
+	}()
+	sessionUptakeTimeout = 200 * time.Millisecond
+	sessionUptakePollInterval = time.Millisecond
+
+	localIPAddrsFunc = func() (map[string]bool, error) {
+		return map[string]bool{"192.0.2.10": true}, nil
+	}
+	// Fresh sessions appear only after the reload, as on a live cluster: a
+	// session visible in the pre-reload snapshot is (correctly) excluded.
+	reloaded := false
+	snapRestartFunc = func(service string, isReload bool) error {
+		assert.Equal(t, "rgw", service)
+		assert.True(t, isReload)
+		reloaded = true
+		return nil
+	}
+	snapCheckActiveFunc = func(service string) error {
+		return nil
+	}
+
+	entity := "client.radosgw.gateway"
+	stale := ClientSessionInfo{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4100, SourceAddr: "192.0.2.10"}
+
+	// Only the other member's gateway minted a fresh session: activation
+	// must NOT succeed on the strength of that foreign session.
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		if !reloaded {
+			return []ClientSessionInfo{stale}, nil
+		}
+		return []ClientSessionInfo{
+			stale,
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4101, SourceAddr: "192.0.2.11"},
+		}, nil
+	}
+	deployed, err := DeployClientKeyrings(context.Background(), nil, "node-a", nil, nil, []string{entity})
+	require.Error(t, err)
+	assert.Empty(t, deployed)
+	assert.Contains(t, err.Error(), "credential uptake")
+
+	// The reloaded local gateway's own session confirms activation.
+	reloaded = false
+	getClientSessionsFunc = func(ctx context.Context) ([]ClientSessionInfo, error) {
+		if !reloaded {
+			return []ClientSessionInfo{stale}, nil
+		}
+		return []ClientSessionInfo{
+			stale,
+			{EntityName: entity, Open: true, Authenticated: true, GlobalID: 4101, SourceAddr: "192.0.2.10"},
+		}, nil
+	}
+	deployed, err = DeployClientKeyrings(context.Background(), nil, "node-a", nil, nil, []string{entity})
+	require.NoError(t, err)
+	assert.Equal(t, []string{entity}, deployed)
 }
 
 func TestWaitLoopsBoundedOnHungSubprocess(t *testing.T) {
@@ -4024,6 +4540,81 @@ func TestBuildAuthStatusRecordErrors(t *testing.T) {
 	_, err = BuildAuthStatus(context.Background(), state2)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "returned no state")
+}
+
+// The saved record — including a blocker naming the admin recovery path —
+// must survive a failed live Ceph query (the reviewer scenario): the status
+// shows the record and marks the live inventory unavailable instead of
+// erroring out and hiding the recovery instructions.
+func TestBuildAuthStatusPreservesSavedBlockerWhenCephUnavailable(t *testing.T) {
+	origDump := dumpAuthKeysFunc
+	origHealth := getAuthHealthWarningsFunc
+	defer func() {
+		dumpAuthKeysFunc = origDump
+		getAuthHealthWarningsFunc = origHealth
+	}()
+
+	ctx := mcTypes.ContextWithLogger(context.Background())
+	db := &sqliteTxAdapter{db: newAuthRotationSQLiteDB(t)}
+	saved := database.AuthRotationRecord{
+		State:         database.AuthRotationStateBlocked,
+		Stage:         database.AuthRotationStageProtectAdmin,
+		TargetKeyType: "aes256k",
+		Blocker:       "Recover access using /var/snap/microceph/common/admin-recovery.keyring",
+		Detail:        "Admin credential recovery is required before continuing",
+	}
+	err := db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return database.SetAuthRotation(ctx, tx, saved)
+	})
+	require.NoError(t, err)
+
+	monitorUnavailable := fmt.Errorf("Ceph monitor unavailable")
+	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
+		return nil, monitorUnavailable
+	}
+	getAuthHealthWarningsFunc = func(ctx context.Context) (AuthHealthWarnings, error) {
+		return AuthHealthWarnings{}, monitorUnavailable
+	}
+
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: db}}
+	status, err := BuildAuthStatus(ctx, state)
+	require.NoError(t, err, "a failed live query must not discard the saved record")
+	assert.Equal(t, saved.State, status.State)
+	assert.Equal(t, saved.Stage, status.Stage)
+	assert.Equal(t, saved.Blocker, status.Blocker)
+	assert.Equal(t, saved.TargetKeyType, status.TargetKeyType)
+	assert.Equal(t, saved.Detail, status.Detail)
+	assert.Empty(t, status.ClientDistribution)
+	assert.Empty(t, status.ServiceDistribution)
+	assert.Equal(t, "blocked", status.Status)
+	assert.Contains(t, status.InventoryError, "live key inventory unavailable")
+
+	// A non-blocked record with a failed live query says so instead of
+	// deriving a misleading distribution-based status.
+	require.NoError(t, db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		rec := saved
+		rec.State = database.AuthRotationStateInProgress
+		rec.Blocker = ""
+		return database.SetAuthRotation(ctx, tx, rec)
+	}))
+	status, err = BuildAuthStatus(ctx, state)
+	require.NoError(t, err)
+	assert.Equal(t, "live key inventory unavailable", status.Status)
+	assert.NotEmpty(t, status.InventoryError)
+}
+
+// The counterpart: a failed RECORD read must stay fatal — a stateless
+// response would be treated as terminal by the CLI's poll, and falling back
+// to a live-only answer would hide a rotation in progress.
+func TestBuildAuthStatusKeepsRecordReadFailureFatal(t *testing.T) {
+	ctx := mcTypes.ContextWithLogger(context.Background())
+	db := newAuthRotationSQLiteDB(t)
+	_, err := db.ExecContext(ctx, "DELETE FROM auth_rotation WHERE id = 1")
+	require.NoError(t, err)
+
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: &sqliteTxAdapter{db: db}}}
+	_, err = BuildAuthStatus(ctx, state)
+	require.ErrorIs(t, err, sql.ErrNoRows)
 }
 
 // sqliteTxAdapter adapts a *sql.DB to the microcluster DB interface, running

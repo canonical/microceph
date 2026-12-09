@@ -110,6 +110,19 @@ func TestFormatAuthStatusText(t *testing.T) {
 	assert.Contains(t, out, "Stage: rotate_clients\n")
 	assert.Contains(t, out, "Target key type: aes256k\n")
 
+	// 1b. Degraded status (live inventory unavailable): the record fields
+	//     still print, marked with the inventory line.
+	respDegraded := &types.AuthStatusResponse{
+		Status:         "blocked",
+		State:          "blocked",
+		Stage:          "protect_admin",
+		Blocker:        "Recover access using /var/snap/microceph/common/admin-recovery.keyring",
+		InventoryError: "live key inventory unavailable: Ceph monitor unavailable",
+	}
+	out = formatAuthStatusText(respDegraded)
+	assert.Contains(t, out, "Blocker: Recover access using /var/snap/microceph/common/admin-recovery.keyring\n")
+	assert.Contains(t, out, "Inventory: live key inventory unavailable: Ceph monitor unavailable\n")
+
 	// 2. Uniform cipher status: no per-client listing.
 	respUniform := &types.AuthStatusResponse{
 		Status: "All client aes256k",

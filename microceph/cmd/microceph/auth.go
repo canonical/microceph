@@ -291,6 +291,9 @@ func formatAuthStatusText(resp *types.AuthStatusResponse) string {
 	if resp.Detail != "" {
 		b.WriteString(fmt.Sprintf("Detail: %s\n", resp.Detail))
 	}
+	if resp.InventoryError != "" {
+		b.WriteString(fmt.Sprintf("Inventory: %s\n", resp.InventoryError))
+	}
 
 	// Daemon (mon./mgr./osd./mds.) key types; the client summary above covers
 	// client entities only.

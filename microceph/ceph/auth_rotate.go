@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,6 +76,12 @@ type ClientSessionInfo struct {
 	// every new authenticated connection, so it distinguishes a session
 	// established after a service reload from a stale pre-reload entry.
 	GlobalID uint64
+	// SourceAddr is the normalized IP of the session's socket_addr — the
+	// connection's peer address as seen by the mon, always populated (unlike
+	// remote_host, which upstream fills only for subscribing sessions). For
+	// a shared credential it ties a fresh session to the member its daemon
+	// runs on: any gateway can mint a fresh global ID at any time.
+	SourceAddr string
 }
 
 // Functions that can be patched for testing.
@@ -126,6 +134,7 @@ var (
 	deployClientKeyringsLocallyFunc    = deployClientKeyringsLocally
 	distributeClientKeyringsFunc       = distributeClientKeyrings
 	confirmEntitySessionUptakeFunc     = confirmEntitySessionUptake
+	localIPAddrsFunc                   = localIPAddrs
 	rotateDaemonsFunc                  = RotateDaemons
 	activateAndCheckFunc               = ActivateAndCheck
 	switchServiceAuthenticationFunc    = SwitchServiceAuthentication
@@ -645,10 +654,27 @@ func PreventNewInsecureKeys(ctx context.Context, targetKeyType string) error {
 // AUTH_INSECURE_SERVICE_KEY_TYPE warning has cleared. Split from
 // RotateDaemons so a resumed rotation re-checks health without re-rotating
 // and restarting every daemon again.
-func ActivateAndCheck(ctx context.Context) error {
+//
+// The health gate verifies what the requested target can promise: for a
+// secure target (aes256k) the warning must be clear — a straggler on an
+// insecure key keeps it raised. For a legacy target (aes) the warning is
+// the EXPECTED state at this point whenever auth_service_cipher still
+// requires a stronger cipher: the service keys were just rotated to aes,
+// and only the next stage switches auth_service_cipher to aes. Requiring
+// the warning to be clear would fail every authorized legacy run after it
+// already changed keys, so the per-daemon re-authentication verified during
+// rotation (restarts interleaved with quorum checks) stands as the check.
+func ActivateAndCheck(ctx context.Context, targetKeyType string) error {
 	hw, err := getAuthHealthWarningsFunc(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to check health warnings after daemon rotation: %w", err)
+	}
+
+	if targetKeyType != "aes256k" {
+		if hw.InsecureServiceKeyType {
+			logger.Infof("AUTH_INSECURE_SERVICE_KEY_TYPE is active as expected after rotating service keys to %q (auth_service_cipher switches to %q in the next stage): %v", targetKeyType, targetKeyType, hw.InsecureServiceDetails)
+		}
+		return nil
 	}
 
 	if hw.InsecureServiceKeyType {
@@ -926,17 +952,48 @@ func NormalizeClientName(name string) string {
 //     a local entity's keyring and must never be used as a distribution path.
 //   - client.fsmir-* (fs mirror peer bootstrap): the remote site's
 //     cephfs-mirror daemon holds this key.
+//   - client.bootstrap-* beyond the well-known set: the prefix is NOT
+//     reserved — Ceph lets operators create under it (e.g. a
+//     client.bootstrap-backup kept in a saved keyring), and MicroCeph itself
+//     creates no bootstrap identities. Only the identities Ceph itself
+//     creates at mon mkfs are managed: rotating them changes the auth DB
+//     only (nothing deploys their keys), which the cipher migration needs,
+//     while any operator-created identity under the prefix has its key held
+//     outside MicroCeph's control.
 //
 // Such entities are reported as unmanaged (manual rotation) instead.
+//
+// Note this is a name-only classification: client.nfs.* entities pass it but
+// are managed only while their NFS placement exists — see
+// nfsServerPlacementActive, which the rotation paths apply on top so that
+// CephFS export credentials (client.nfs.<cluster-id>.<fs-name>.<hash>) are
+// reported as unmanaged rather than deployed to a member named after the
+// export hash.
 func IsMicroCephManagedClient(entityName string) bool {
 	norm := NormalizeClientName(entityName)
 	if norm == "client.admin" || norm == "client.radosgw.gateway" {
 		return true
 	}
+	if strings.HasPrefix(norm, "client.bootstrap-") {
+		return wellKnownBootstrapClients[norm]
+	}
 	return strings.HasPrefix(norm, "client.rbd-mirror.") ||
 		strings.HasPrefix(norm, "client.cephfs-mirror.") ||
-		strings.HasPrefix(norm, "client.nfs.") ||
-		strings.HasPrefix(norm, "client.bootstrap-")
+		strings.HasPrefix(norm, "client.nfs.")
+}
+
+// wellKnownBootstrapClients are the bootstrap identities Ceph itself creates
+// at mon mkfs. MicroCeph provisions daemon keys through its admin access and
+// never consumes them, but they belong to the cluster's infrastructure, so a
+// full rotation re-keys them like upstream's rotate-all. Any other
+// client.bootstrap-* entity is operator-created and unmanaged.
+var wellKnownBootstrapClients = map[string]bool{
+	"client.bootstrap-osd":        true,
+	"client.bootstrap-mgr":        true,
+	"client.bootstrap-mds":        true,
+	"client.bootstrap-rgw":        true,
+	"client.bootstrap-rbd":        true,
+	"client.bootstrap-rbd-mirror": true,
 }
 
 func getClientKeyringPaths(clientName string) ([]string, string) {
@@ -1004,6 +1061,36 @@ func clientConsumerMembers(ctx context.Context, s interfaces.StateInterface, ent
 	default:
 		return nil, nil
 	}
+}
+
+// nfsServerPlacementActive reports whether a client.nfs.* entity is the
+// server credential of a current NFS placement: EnableNFS creates it as
+// client.nfs.<cluster-id>.<hostname> for the member running the service, so
+// the trailing component must name a member that currently runs NFS. Any
+// other client.nfs.* entity is NOT a placement credential — notably the
+// export credentials that 'ceph nfs export create cephfs' creates as
+// client.nfs.<cluster-id>.<fs-name>.<hash>: they name no member, and their
+// key lives in the mgr's NFS export configuration rather than in a member's
+// ganesha keyring, so rotating them here would demand deployment from a
+// member named after the export hash. They must be rotated manually through
+// the export tooling instead. Without cluster state (unit tests) the check
+// cannot run and every client.nfs.* entity stays managed, preserving the
+// name-only classification.
+func nfsServerPlacementActive(ctx context.Context, s interfaces.StateInterface, norm string) (bool, error) {
+	if s == nil || s.ClusterState() == nil || s.ClusterState().Database() == nil {
+		return true, nil
+	}
+
+	remainder := strings.TrimPrefix(norm, "client.nfs.")
+	parts := strings.Split(remainder, ".")
+	member := parts[len(parts)-1]
+
+	members, err := membersRunningService(ctx, s, "nfs")
+	if err != nil {
+		return false, fmt.Errorf("failed to verify the NFS placement of %s: %w", norm, err)
+	}
+
+	return slices.Contains(members, member), nil
 }
 
 // memberConsumesEntity reports whether this member consumes the client
@@ -1112,12 +1199,16 @@ func entitySessionGlobalIDs(ctx context.Context, entity string) (map[uint64]bool
 // loaded and authenticated with its credential — the readiness signal that a
 // mere service-active check cannot provide: it polls the monitor session list
 // until a session for the entity appears that is open, has completed the
-// cephx handshake, and carries a global ID minted after the pre-reload
-// snapshot. Activation runs after the commit retired the old key, so a fresh
-// authenticated session can only have been established with the new
-// credential. Transient session-list errors (mon election blips) are retried
-// until the deadline.
-func confirmEntitySessionUptake(ctx context.Context, entity string, preReloadSessionIDs map[uint64]bool) error {
+// cephx handshake, carries a global ID minted after the pre-reload snapshot,
+// AND originates from one of this member's own addresses. The source-address
+// match is what ties the session to the daemon just reloaded: for a shared
+// credential (client.radosgw.gateway) any member's gateway can mint a fresh
+// global ID at any time, and a foreign session must never confirm this
+// member's activation. Activation runs after the commit retired the old key,
+// so a fresh authenticated session can only have been established with the
+// new credential. Transient session-list errors (mon election blips) are
+// retried until the deadline.
+func confirmEntitySessionUptake(ctx context.Context, entity string, preReloadSessionIDs map[uint64]bool, localAddrs map[string]bool) error {
 	entity = NormalizeClientName(entity)
 	deadline := time.Now().Add(sessionUptakeTimeout)
 	var lastObservation string
@@ -1130,11 +1221,11 @@ func confirmEntitySessionUptake(ctx context.Context, entity string, preReloadSes
 			lastObservation = fmt.Sprintf("session query failed: %v", err)
 		} else {
 			for _, sess := range sessions {
-				if NormalizeClientName(sess.EntityName) == entity && sess.Open && sess.Authenticated && !preReloadSessionIDs[sess.GlobalID] {
+				if NormalizeClientName(sess.EntityName) == entity && sess.Open && sess.Authenticated && !preReloadSessionIDs[sess.GlobalID] && localAddrs[sess.SourceAddr] {
 					return nil
 				}
 			}
-			lastObservation = fmt.Sprintf("no newly authenticated %s session (only stale or foreign sessions seen)", entity)
+			lastObservation = fmt.Sprintf("no newly authenticated %s session from a local address (only stale or foreign sessions seen)", entity)
 		}
 
 		if time.Now().After(deadline) {
@@ -1185,12 +1276,21 @@ func deployClientKeyringsLocally(ctx context.Context, s interfaces.StateInterfac
 	if activate && service != "" {
 		// Snapshot the entity's current sessions before the reload: the
 		// uptake check below must match a session established BY the reloaded
-		// daemon, not the dead one's lingering entry (or another member's
-		// session for a shared credential). Failing closed here is cheap: a
-		// broken session query fails the post-reload poll anyway.
+		// daemon, not the dead one's lingering entry. Failing closed here is
+		// cheap: a broken session query fails the post-reload poll anyway.
 		preReloadSessionIDs, err := entitySessionGlobalIDs(ctx, entity)
 		if err != nil {
 			return false, fmt.Errorf("failed to snapshot %s sessions before reloading %s: %w", entity, service, err)
+		}
+
+		// The consumer runs on this member, so the confirming session must
+		// originate from a local address: for a shared credential another
+		// member's daemon can mint a fresh global ID at any time, and that
+		// foreign session must not satisfy this member's activation. Fail
+		// closed, as with the snapshot above.
+		localAddrs, err := localIPAddrsFunc()
+		if err != nil {
+			return false, fmt.Errorf("failed to determine local addresses for the %s uptake check: %w", entity, err)
 		}
 
 		// A live daemon holds the old secret in memory: it must reload so it
@@ -1210,8 +1310,9 @@ func deployClientKeyringsLocally(ctx context.Context, s interfaces.StateInterfac
 
 		// Process activity alone does not prove credential uptake: confirm
 		// the daemon actually authenticated by requiring a fresh (post-
-		// reload) authenticated monitor session for the entity.
-		err = confirmEntitySessionUptakeFunc(ctx, entity, preReloadSessionIDs)
+		// reload) authenticated monitor session for the entity from one of
+		// this member's own addresses.
+		err = confirmEntitySessionUptakeFunc(ctx, entity, preReloadSessionIDs, localAddrs)
 		if err != nil {
 			return false, fmt.Errorf("service %s reloaded but credential uptake for %s could not be established: %w", service, entity, err)
 		}
@@ -1269,6 +1370,14 @@ func DeployClientKeyrings(ctx context.Context, s interfaces.StateInterface, loca
 // asked to reload; keyring content and activation travel as separate request
 // fields so a staging round never activates. Returns the members that
 // confirmed deployment of the entity.
+//
+// Remote members are contacted first and the coordinator last, and the
+// first failure stops the round (members not yet attempted report nothing).
+// For an activation round this is safe: activation only runs after every
+// consumer confirmed staging and the key was committed, so a member that is
+// never reached still holds the new keyring on disk and loads it on its
+// next successful service start; the blocked run and its re-run surface and
+// finish the missed activations.
 func distributeClientKeyrings(ctx context.Context, s interfaces.StateInterface, localMember string, entity string, pendingSecret string, finalKeyring string, activate bool) (map[string]bool, error) {
 	confirmed := map[string]bool{}
 
@@ -1568,7 +1677,9 @@ func writeClientKeyring(destPath string, entity string, secret string) error {
 //   - Skips clients already rotated on a previous attempt (recorded in
 //     progress) and appends each completed client to it as it goes, so a
 //     resumed rotation does not re-rotate finished credentials.
-func RotateManagedClients(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress) (ClientRotationResult, error) {
+//
+// checkpoint, when set, persists progress after each completed client.
+func RotateManagedClients(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress, checkpoint func()) (ClientRotationResult, error) {
 	if progress == nil {
 		progress = &AuthRotationProgress{}
 	}
@@ -1614,6 +1725,25 @@ func RotateManagedClients(ctx context.Context, s interfaces.StateInterface, targ
 			continue
 		}
 
+		// A client.nfs.* entity is managed only while its NFS placement
+		// exists: the export credentials created by
+		// 'ceph nfs export create cephfs' share the client.nfs. prefix but
+		// name no member and belong to the mgr's export configuration, so
+		// they are reported as unmanaged (manual rotation) instead of
+		// demanding deployment from a member named after the export hash.
+		if strings.HasPrefix(norm, "client.nfs.") {
+			managed, err := nfsServerPlacementActive(ctx, s, norm)
+			if err != nil {
+				return result, err
+			}
+			if !managed {
+				if entry.KeyType != targetKeyType {
+					result.UnmanagedClients = append(result.UnmanagedClients, norm)
+				}
+				continue
+			}
+		}
+
 		// Resume progress: skip entities already rotated on a previous attempt.
 		if slices.Contains(progress.RotatedClients, norm) {
 			continue
@@ -1626,6 +1756,11 @@ func RotateManagedClients(ctx context.Context, s interfaces.StateInterface, targ
 		}
 		progress.RotatedClients = append(progress.RotatedClients, norm)
 		result.RotatedClients = append(result.RotatedClients, norm)
+		// Persist per entity: a coordinator interrupted mid-stage resumes
+		// without re-rotating the clients this attempt already finished.
+		if checkpoint != nil {
+			checkpoint()
+		}
 	}
 
 	// Formulate blocker message if any blockers exist
@@ -1735,7 +1870,7 @@ func isDaemonEntityName(name string) bool {
 // caller). Daemon credentials (mon., mgr., osd., mds.) are rejected: they are
 // rotated by the cluster-wide pipeline only. Unmanaged or unknown entities are
 // rejected before any rotation state is persisted.
-func validateSingleClientTarget(ctx context.Context, clientName string) (*AuthKeyEntry, error) {
+func validateSingleClientTarget(ctx context.Context, s interfaces.StateInterface, clientName string) (*AuthKeyEntry, error) {
 	entries, err := dumpAuthKeysFunc(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dump auth keys for client validation: %w", err)
@@ -1750,6 +1885,15 @@ func validateSingleClientTarget(ctx context.Context, clientName string) (*AuthKe
 		}
 		if !IsMicroCephManagedClient(clientName) {
 			return nil, fmt.Errorf("client %q is not managed by MicroCeph: unmanaged credentials must be rotated manually", clientName)
+		}
+		if strings.HasPrefix(clientName, "client.nfs.") {
+			managed, err := nfsServerPlacementActive(ctx, s, clientName)
+			if err != nil {
+				return nil, err
+			}
+			if !managed {
+				return nil, fmt.Errorf("client %q is not managed by MicroCeph: NFS export credentials belong to the export configuration and must be rotated manually", clientName)
+			}
 		}
 		return &entry, nil
 	}
@@ -1849,6 +1993,19 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 		}
 	}
 
+	// checkpointProgress persists in-stage progress through the lock-checked
+	// path DURING a stage (per acknowledged member, per rotated client, at
+	// the mon key rotation): saveProgress only runs at stage end or on a
+	// returned error, so a coordinator interrupted mid-stage (no error
+	// return, no stage end) would resume with an empty progress and repeat
+	// work the interrupted attempt already finished. Best-effort like
+	// saveProgress: a lost lock skips the write, and the worker is
+	// cancelling anyway.
+	checkpointProgress := func() {
+		rec.StepProgress = progress.String()
+		persistRotationRecord(ctx, s, lockToken, rec)
+	}
+
 	// failRun records the failed state so auth status can tell a dead run from
 	// a live one, persisting the partial progress along with it.
 	failRun := func(msg string, err error) (*database.AuthRotationRecord, error) {
@@ -1891,7 +2048,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 	// Stage 3: Rotate daemons (Upstream step 3)
 	if shouldRun(database.AuthRotationStageRotateDaemons) {
 		_ = setStage(database.AuthRotationStageRotateDaemons)
-		err := rotateDaemonsFunc(ctx, s, resolvedKeyType, progress)
+		err := rotateDaemonsFunc(ctx, s, resolvedKeyType, progress, checkpointProgress)
 		if err != nil {
 			return failRun("daemon key rotation failed", err)
 		}
@@ -1901,7 +2058,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 	// Stage 4: Activate and check (Upstream step 4)
 	if shouldRun(database.AuthRotationStageActivateAndCheck) {
 		_ = setStage(database.AuthRotationStageActivateAndCheck)
-		err := activateAndCheckFunc(ctx)
+		err := activateAndCheckFunc(ctx, resolvedKeyType)
 		if err != nil {
 			return failRun("daemon activation check failed", err)
 		}
@@ -1928,7 +2085,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 	// Stage 7: Rotate client credentials (Upstream step 9)
 	if shouldRun(database.AuthRotationStageRotateClients) {
 		_ = setStage(database.AuthRotationStageRotateClients)
-		clientResult, err := rotateManagedClientsFunc(ctx, s, resolvedKeyType, progress)
+		clientResult, err := rotateManagedClientsFunc(ctx, s, resolvedKeyType, progress, checkpointProgress)
 		if err != nil {
 			return failRun("client key rotation failed", err)
 		}
@@ -2155,14 +2312,35 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 	}
 
 	// The synchronous error paths release the lock themselves; the detached
-	// runner releases it with the latest heartbeat-renewed token.
-	releaseLock := func() {
-		if hasDB {
-			_ = s.ClusterState().Database().Transaction(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
-				_, err := database.ReleaseAuthRotationLock(ctx, tx, token)
-				return err
-			})
+	// runner releases it with the latest heartbeat-renewed token. The release
+	// must run on a detached context that retains the database logger:
+	// microcluster's transaction layer requires it, and a bare background
+	// context makes the release fail with "Logger does not exist on context"
+	// — leaving an idle record with the lock still held, so an operator
+	// correcting a rejected command is refused as "in progress" until the
+	// lease expires. A release failure is surfaced, not swallowed.
+	releaseLock := func() error {
+		if !hasDB {
+			return nil
 		}
+		err := s.ClusterState().Database().Transaction(detachedRotationContext(ctx), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := database.ReleaseAuthRotationLock(ctx, tx, token)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("failed to release the rotation lock (it stays held until its lease expires): %w", err)
+		}
+		return nil
+	}
+
+	// failSync releases the lock for a synchronous validation failure and
+	// surfaces a release error alongside it.
+	failSync := func(err error) error {
+		relErr := releaseLock()
+		if relErr != nil {
+			return errors.Join(err, relErr)
+		}
+		return err
 	}
 
 	// Peek at the record to decide whether this invocation resumes an incomplete
@@ -2184,8 +2362,7 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 			return nil
 		})
 		if err != nil {
-			releaseLock()
-			return nil, fmt.Errorf("failed to read rotation record: %w", err)
+			return nil, failSync(fmt.Errorf("failed to read rotation record: %w", err))
 		}
 	}
 
@@ -2197,15 +2374,13 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 	// A resume keeps the empty --key-type exemption and inherits the record's
 	// target below; --client rotations keep the preferred-cipher default.
 	if clientName == "" && !resuming && targetKeyType == "" {
-		releaseLock()
-		return nil, fmt.Errorf("--key-type is required for a full rotation: specify the cipher to rotate all keys to (e.g. --key-type aes256k to migrate to the aes256k cipher and address CVE-2025-30156)")
+		return nil, failSync(fmt.Errorf("--key-type is required for a full rotation: specify the cipher to rotate all keys to (e.g. --key-type aes256k to migrate to the aes256k cipher and address CVE-2025-30156)"))
 	}
 
 	// Resolve target key type
 	resolvedKeyType, err := resolveRotationTargetKeyType(ctx, resuming, recordTarget, targetKeyType)
 	if err != nil {
-		releaseLock()
-		return nil, err
+		return nil, failSync(err)
 	}
 
 	if clientName != "" && !isDaemonEntityName(clientName) {
@@ -2215,10 +2390,9 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 	// Validate the single-client target before the rotation record is
 	// initialised: a bad --client filter must never be persisted.
 	if clientName != "" {
-		_, err = validateSingleClientTarget(ctx, clientName)
+		_, err = validateSingleClientTarget(ctx, s, clientName)
 		if err != nil {
-			releaseLock()
-			return nil, err
+			return nil, failSync(err)
 		}
 
 		// Single-client rotations skip the pipeline's readiness stage, but
@@ -2235,8 +2409,7 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 		}
 		err = checkCipherCompatibilityFunc(ctx, checkType)
 		if err != nil {
-			releaseLock()
-			return nil, fmt.Errorf("cipher compatibility check failed: %w", err)
+			return nil, failSync(fmt.Errorf("cipher compatibility check failed: %w", err))
 		}
 	}
 
@@ -2249,8 +2422,7 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 			return err
 		})
 		if err != nil {
-			releaseLock()
-			return nil, err
+			return nil, failSync(err)
 		}
 	} else {
 		rec = &database.AuthRotationRecord{
@@ -2347,7 +2519,7 @@ func ExecuteAuthRotation(ctx context.Context, s interfaces.StateInterface, targe
 		if clientName != "" {
 			_, runErr = runSingleClientRotation(runCtx, s, rec, clientName, resolvedKeyType, tokenGetter)
 		} else {
-			_, runErr = runAuthRotationPipeline(runCtx, s, rec, resolvedKeyType, tokenGetter)
+			_, runErr = runAuthRotationPipelineFunc(runCtx, s, rec, resolvedKeyType, tokenGetter)
 		}
 		if runErr != nil {
 			logger.Errorf("auth rotation ended with error: %v", runErr)
@@ -2942,7 +3114,12 @@ func waitForOSDUp(ctx context.Context, osdID int64, timeout time.Duration) error
 // daemons one at a time, then the coordinator's own. Units already completed on
 // a previous attempt (recorded in progress) are skipped, so a resumed rotation
 // does not re-rotate the mon. key or restart the daemons of finished members.
-func RotateDaemons(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress) error {
+// checkpoint, when set, persists in-stage progress: it runs the moment the
+// mon key rotation lands and right after each member's acknowledgment, so a
+// coordinator interrupted mid-stage resumes without re-minting the mon key
+// (which would force every member to restart again) and without
+// re-requesting members that already completed.
+func RotateDaemons(ctx context.Context, s interfaces.StateInterface, targetKeyType string, progress *AuthRotationProgress, checkpoint func()) error {
 	if progress == nil {
 		progress = &AuthRotationProgress{}
 	}
@@ -2964,6 +3141,9 @@ func RotateDaemons(ctx context.Context, s interfaces.StateInterface, targetKeyTy
 		}
 		monKeyring = rotated
 		progress.MonRotated = true
+		if checkpoint != nil {
+			checkpoint()
+		}
 	}
 
 	// 2. Fan out per-member rotation to remote members, one at a time, asking
@@ -2974,7 +3154,19 @@ func RotateDaemons(ctx context.Context, s interfaces.StateInterface, targetKeyTy
 			MonKeyring: monKeyring,
 			Skip:       progress.RotatedMembers,
 		}
-		completed, err := sendMemberAuthRotateFunc(ctx, s.ClusterState(), req)
+		// Persist each acknowledgment before the next member is contacted:
+		// the completed list alone only reaches the record at stage end, so
+		// an interruption during a later member's request would otherwise
+		// re-request every member that already rotated.
+		onMemberCompleted := func(hostname string) {
+			if !slices.Contains(progress.RotatedMembers, hostname) {
+				progress.RotatedMembers = append(progress.RotatedMembers, hostname)
+			}
+			if checkpoint != nil {
+				checkpoint()
+			}
+		}
+		completed, err := sendMemberAuthRotateFunc(ctx, s.ClusterState(), req, onMemberCompleted)
 		for _, hostname := range completed {
 			if !slices.Contains(progress.RotatedMembers, hostname) {
 				progress.RotatedMembers = append(progress.RotatedMembers, hostname)
@@ -2999,6 +3191,9 @@ func RotateDaemons(ctx context.Context, s interfaces.StateInterface, targetKeyTy
 		}
 		if summary != nil && summary.Hostname != "" && !slices.Contains(progress.RotatedMembers, summary.Hostname) {
 			progress.RotatedMembers = append(progress.RotatedMembers, summary.Hostname)
+			if checkpoint != nil {
+				checkpoint()
+			}
 		}
 	}
 
@@ -3257,10 +3452,55 @@ func parseClientSessions(output string) []ClientSessionInfo {
 			Open:               open,
 			Authenticated:      s.Get("authenticated").Bool(),
 			GlobalID:           s.Get("global_id").Uint(),
+			SourceAddr:         sessionSourceAddr(s.Get("socket_addr.addr").String()),
 		})
 	}
 
 	return sessions
+}
+
+// sessionSourceAddr normalizes a mon session's socket_addr.addr field
+// ("IP:port") to the bare IP in canonical form; an absent or unparsable
+// field yields "" (which matches no local address, failing closed).
+func sessionSourceAddr(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return ""
+	}
+	return ip.Unmap().String()
+}
+
+// localIPAddrs returns this member's own IP addresses across every
+// interface, loopback included: the complete set of source addresses a
+// locally running consumer's monitor connections can have, whichever
+// interface or address family they use.
+func localIPAddrs() (map[string]bool, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("failed to enumerate local interface addresses: %w", err)
+	}
+
+	local := map[string]bool{}
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		local[ip.Unmap().String()] = true
+	}
+	if len(local) == 0 {
+		return nil, fmt.Errorf("found no local interface addresses")
+	}
+
+	return local, nil
 }
 
 // splitMonTellOutput splits 'tell mon.*' output into per-monitor JSON
@@ -3361,21 +3601,27 @@ func BuildAuthStatus(ctx context.Context, s interfaces.StateInterface) (types.Au
 		}
 	}
 
-	// 2. Query Ceph auth keys to compute the daemon and client cipher distributions
+	// 2. Query Ceph auth keys to compute the daemon and client cipher
+	//    distributions. Best effort: the saved record — including a blocker
+	//    naming the admin recovery path — is most valuable exactly when Ceph
+	//    is hard to reach, so a failed live query marks the inventory
+	//    unavailable and leaves the distributions empty instead of
+	//    discarding the record with an error.
 	entries, err := dumpAuthKeysFunc(ctx)
 	if err != nil {
-		return resp, fmt.Errorf("failed to dump auth keys: %w", err)
-	}
-
-	for _, entry := range entries {
-		cipher := entry.KeyType
-		if cipher == "" {
-			cipher = "unknown"
-		}
-		if entry.EntityType == "client" {
-			resp.ClientDistribution[cipher] = append(resp.ClientDistribution[cipher], entry.EntityName)
-		} else {
-			resp.ServiceDistribution[cipher] = append(resp.ServiceDistribution[cipher], entry.EntityName)
+		logger.Warnf("failed to dump auth keys for the live cipher inventory: %v", err)
+		resp.InventoryError = fmt.Sprintf("live key inventory unavailable: %v", err)
+	} else {
+		for _, entry := range entries {
+			cipher := entry.KeyType
+			if cipher == "" {
+				cipher = "unknown"
+			}
+			if entry.EntityType == "client" {
+				resp.ClientDistribution[cipher] = append(resp.ClientDistribution[cipher], entry.EntityName)
+			} else {
+				resp.ServiceDistribution[cipher] = append(resp.ServiceDistribution[cipher], entry.EntityName)
+			}
 		}
 	}
 
@@ -3411,6 +3657,8 @@ func BuildAuthStatus(ctx context.Context, s interfaces.StateInterface) (types.Au
 	//    only so a large mixed cluster does not produce one enormous line.
 	if resp.State == database.AuthRotationStateBlocked {
 		resp.Status = "blocked"
+	} else if resp.InventoryError != "" {
+		resp.Status = "live key inventory unavailable"
 	} else if len(resp.ClientDistribution) == 1 {
 		// All clients use a single cipher
 		for cipher := range resp.ClientDistribution {

@@ -51,8 +51,16 @@ External consumers
 
 Credentials held outside MicroCeph's control are never rotated automatically;
 a full rotation pauses and names them as blockers instead. Typical examples
-are keyrings exported to another cluster (``client.<remote>``) and keys
-deployed to external applications such as OpenStack.
+are keyrings exported to another cluster (``client.<remote>``), keys
+deployed to external applications such as OpenStack, CephFS NFS export
+credentials (``client.nfs.<cluster-id>.<fs-name>.<hash>``, created by
+``ceph nfs export create cephfs``), whose keys belong to the export
+configuration rather than to a member's keyring, and operator-created
+credentials under the ``client.bootstrap-`` prefix — the prefix is not
+reserved, so only the bootstrap identities Ceph itself creates
+(``client.bootstrap-osd``, ``-mgr``, ``-mds``, ``-rgw``, ``-rbd`` and
+``-rbd-mirror``) are rotated; any other, such as a ``client.bootstrap-backup``
+kept in a saved keyring, is reported for manual rotation.
 
 To hand over a replacement key manually:
 
@@ -65,7 +73,10 @@ To hand over a replacement key manually:
    sudo microceph.ceph auth get client.cinder
 
 Deliver the new keyring to the external consumer and restart the application
-using it, then resume the paused rotation by re-running the command.
+using it, then resume the paused rotation by re-running the command. For an
+NFS export credential the consumer is the export itself: rotate the key as
+above and update the export to use it (see ``ceph nfs export --help``), then
+resume the rotation.
 
 The ``client.admin`` key is a special case: it is distributed through the
 ``ceph-conf`` content interface (see :ref:`Snap content interface for
@@ -99,13 +110,30 @@ What to repair depends on how far the rotation got:
   nothing was committed. Repair the member (cluster membership, snap
   services) and re-run the rotation.
 - **A member received the key but its service did not reload** (the blocker
-  says a member "did not activate"): the replacement keyring is already on
-  that member's disk. Fix what prevented the reload, then either re-run the
-  rotation or reload the service by hand, for example ``sudo snap restart
-  microceph.rgw``; the daemon loads the staged keyring and re-authenticates.
+  says a member "did not activate", or that activation failed): the
+  replacement keyring is already on that member's disk. Fix what prevented
+  the reload, then either re-run the rotation or reload the service by
+  hand, for example ``sudo snap restart microceph.rgw``; the daemon loads
+  the staged keyring and re-authenticates.
+
+  Activation stops at the first failing member, and the member coordinating
+  the rotation reloads its own services last — so members that were never
+  attempted (the coordinator included) are in the same state as the failed
+  one: still running with the previous key in memory, with the replacement
+  keyring already staged on disk. They keep serving until their tickets
+  expire, and re-running the rotation reloads them together with the
+  repaired member; nothing was skipped permanently.
 - **A daemon-stage step failed** (mon, mgr, osd or mds rotation): re-run the
   rotation. It resumes where it stopped and skips the members that already
   completed.
+
+After a repair and re-run, verify the affected members both have and use the
+replacement key: compare ``sudo microceph.ceph auth get-key <entity>`` with
+the keyring file on the member (for example
+``/var/snap/microceph/current/conf/radosgw/keyring``), and confirm the
+restarted daemon re-authenticated — it appears in the service list of
+``sudo microceph.ceph -s``, which requires a successful authentication, and
+``sudo microceph auth status`` reports the credential at the target cipher.
 
 Resume or abort
 ---------------

@@ -30,6 +30,10 @@ type AuthStatusResponse struct {
 	ServiceDistribution map[string][]string `json:"service_distribution,omitempty" yaml:"service_distribution,omitempty"`
 	ClientDistribution  map[string][]string `json:"client_distribution,omitempty" yaml:"client_distribution,omitempty"`
 	HealthWarnings      []string            `json:"health_warnings,omitempty" yaml:"health_warnings,omitempty"`
+	// InventoryError reports that the live Ceph key inventory could not be
+	// queried: the saved rotation record (state, stage, blocker, detail) is
+	// still shown, and the distributions are empty rather than absent.
+	InventoryError string `json:"inventory_error,omitempty" yaml:"inventory_error,omitempty"`
 }
 
 // MemberAuthRotateRequest is the per-member daemon rotation request the coordinator

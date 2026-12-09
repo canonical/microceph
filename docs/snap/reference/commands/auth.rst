@@ -56,6 +56,14 @@ a ``--client`` rotation — and the command refuses while any daemon runs an
 older release, since such a daemon can no longer authenticate once the
 credential it consumes is rotated.
 
+``aes`` is also a valid target, re-keying every credential without changing
+ciphers (key hygiene, or a deliberate move back to the legacy cipher). A
+full rotation to ``aes`` never weakens the cluster's cipher policy for you:
+it refuses unless you first permit the legacy cipher yourself (add ``aes``
+to ``auth_allowed_ciphers`` and set ``mon_auth_allow_insecure_key true``),
+and the ``AUTH_INSECURE_*`` health warnings it raises are the expected end
+state of such a run, cleared only when you migrate to ``aes256k``.
+
 The rotation will be paused when a blocker is encountered, for example by
 credentials unknown to the snap, incompatible client sessions or a pending
 ``client.admin`` rotation. Re-running the command with the same key type
@@ -96,6 +104,11 @@ last one was aborted), ``in_progress``, ``blocked``, ``failed`` or
 the target key type, details of the failure (if any) and the key types currently
 in use by service and client keys, so a mixed cluster is easy to spot. The
 ``--json`` flag can be used for machine-readable output.
+
+The saved rotation record — state, stage, blocker (including recovery
+instructions) and detail — comes from the cluster database and is shown even
+when the Ceph monitors are unreachable; in that case the live key inventory
+is reported as unavailable and the cipher distributions are omitted.
 
 Usage:
 
