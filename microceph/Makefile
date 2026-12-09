@@ -50,7 +50,9 @@ update-gomod:
 # Update lxd-generate generated database helpers.
 .PHONY: update-schema
 update-schema:
-	go generate ./...
+	# Only the lxd-generate directives: the mockery ones load the package,
+	# which does not compile until goimports below restores the imports.
+	go generate -run mapper ./database/...
 	gofmt -s -w ./database/
 	goimports -w ./database/
 	@echo "Code generation completed"
