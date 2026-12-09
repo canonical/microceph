@@ -60,6 +60,12 @@ func GetConstConfigTable() ConfigTable {
 		"cluster_network":             {"global", ClusterConfigRW, []string{"osd"}},
 		"rbd_default_features":        {"global", ClusterConfigRW, []string{}},
 		"osd_pool_default_crush_rule": {"global", ClusterConfigRW, []string{}},
+		// Port range the OSD, MGR and MDS messengers bind to. Daemons pick
+		// a port only when they start, so the OSDs are restarted to apply a
+		// change. MGR and MDS have no restart handler yet; they move to the
+		// new range on their next restart.
+		"ms_bind_port_min": {"global", ClusterConfigRW, []string{"osd"}},
+		"ms_bind_port_max": {"global", ClusterConfigRW, []string{"osd"}},
 		// RGW config keys
 		"rgw_s3_auth_use_keystone":                    {"global", ClusterConfigRW, []string{"rgw"}},
 		"rgw_keystone_url":                            {"global", ClusterConfigRW, []string{"rgw"}},
