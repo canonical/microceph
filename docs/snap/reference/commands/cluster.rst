@@ -1,3 +1,6 @@
+.. meta::
+   :description: Reference for the microceph cluster command and its subcommands, which manage cluster members, configuration, maintenance and the cluster database.
+
 ===========
 ``cluster``
 ===========
@@ -348,3 +351,7 @@ Usage:
 .. code-block:: none
 
    microceph cluster sql <query> [flags]
+
+Pass ``.schema`` as the query to print the database schema, or ``.dump`` to
+print the schema and data. See :ref:`cluster-database` for the tables and what
+they hold.

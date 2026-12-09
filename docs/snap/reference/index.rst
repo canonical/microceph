@@ -1,5 +1,5 @@
 .. meta::
-   :description: MicroCeph reference information, including CLI commands and release notes. 
+   :description: MicroCeph reference information, including CLI commands, the cluster database and release notes.
 
 .. _snap-reference:
 
@@ -22,6 +22,18 @@ with ``microceph help``.
    :maxdepth: 1
 
    commands/index
+
+
+Cluster database
+----------------
+
+The cluster database section explains how to inspect the database that
+MicroCeph keeps its cluster state in, and what each of its tables holds.
+
+.. toctree::
+   :maxdepth: 1
+
+   cluster-database
 
 
 Release Notes
