@@ -2617,7 +2617,7 @@ def test_probe_instance_network_missing_curl_is_a_harness_error_not_preflight(mo
 
 
 def test_probe_instance_network_recovers_and_reprobes_only_the_failed_endpoint(monkeypatch):
-    archive = "http://archive.ubuntu.com/ubuntu/dists/"
+    archive = "https://archive.ubuntu.com/ubuntu/dists/noble/InRelease"
     h, cap, calls, sleeps = _probe_harness(monkeypatch, lambda url, n: 1 if (url == archive and n < 3) else 0)
 
     h.probe_instance_network()
@@ -2640,7 +2640,7 @@ def test_probe_instance_network_outage_fails_with_preflight_annotation(monkeypat
     expected = (
         "PREFLIGHT: endpoint checks failed from container microceph-img-builder in outer VM vm1: "
         "snap-store (https://api.snapcraft.io/v2/snaps/info/lxd), "
-        "ubuntu-archive (http://archive.ubuntu.com/ubuntu/dists/)"
+        "ubuntu-archive (https://archive.ubuntu.com/ubuntu/dists/noble/InRelease)"
     )
     assert str(exc.value) == expected
     assert len(calls) == 3 * 2
@@ -2652,7 +2652,7 @@ def test_probe_instance_network_outage_fails_with_preflight_annotation(monkeypat
 
 
 def test_probe_instance_network_names_only_the_unreachable_endpoint(monkeypatch):
-    archive = "http://archive.ubuntu.com/ubuntu/dists/"
+    archive = "https://archive.ubuntu.com/ubuntu/dists/noble/InRelease"
     h, cap, _, _ = _probe_harness(monkeypatch, lambda url, n: 7 if url == archive else 0)
 
     with pytest.raises(AssertionError) as exc:

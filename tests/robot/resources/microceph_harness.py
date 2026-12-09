@@ -78,7 +78,7 @@ RAW_LXC_DEVICE_ALLOW = "lxc.cgroup2.devices.allow = b 7:* rwm\\nlxc.cgroup2.devi
 # probed from the instance that is about to install rather than from the runner.
 PREFLIGHT_ENDPOINTS = (
     ("snap-store", "https://api.snapcraft.io/v2/snaps/info/lxd", ("Snap-Device-Series: 16",)),
-    ("ubuntu-archive", "http://archive.ubuntu.com/ubuntu/dists/", ()),
+    ("ubuntu-archive", "https://archive.ubuntu.com/ubuntu/dists/noble/InRelease", ()),
 )
 # The probe uses curl, the same tool as tests/scripts/preflight.sh; the Ubuntu images the
 # harness launches ship it by default. A missing curl is reported as a harness error,
