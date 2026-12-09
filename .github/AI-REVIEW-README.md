@@ -1,6 +1,6 @@
 # AI PR reviews
 
-MicroCeph calls the [shared PR review workflow](https://github.com/canonical/openstack-agentic-skills/blob/dfcdcfa891477da6909341bf9078e80e6e3291e1/.github/workflows/review.md) from [pr-review.yaml](workflows/pr-review.yaml). It posts advisory findings as comments, not approvals or requests for changes.
+MicroCeph calls the [shared PR review workflow](https://github.com/canonical/openstack-agentic-skills/blob/e28168a96062212e1e2c6f34154a606d7adad917/.github/workflows/review.md) from [pr-review.yaml](workflows/pr-review.yaml). It posts advisory findings as comments, not approvals or requests for changes.
 
 ## Request a review
 

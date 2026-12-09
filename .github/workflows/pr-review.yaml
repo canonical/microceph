@@ -25,7 +25,7 @@ jobs:
       github.event_name != 'issue_comment' ||
       (github.event.issue.pull_request &&
        (contains(github.event.comment.body, '/review') || contains(github.event.comment.body, '/approve review')))
-    uses: canonical/openstack-agentic-skills/.github/workflows/review.lock.yml@dfcdcfa891477da6909341bf9078e80e6e3291e1
+    uses: canonical/openstack-agentic-skills/.github/workflows/review.lock.yml@e28168a96062212e1e2c6f34154a606d7adad917
     with:
       pr-number: ${{ inputs.pr-number }}
       head-sha: ${{ inputs.head-sha }}
