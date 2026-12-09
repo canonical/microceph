@@ -1,3 +1,6 @@
+.. meta::
+   :description: Reference for the microceph cluster command and its subcommands, including the roles and statuses that microceph cluster list reports.
+
 ===========
 ``cluster``
 ===========
@@ -242,6 +245,50 @@ Usage:
 .. code-block:: none
 
    microceph cluster list [flags]
+
+Flags:
+
+.. code-block:: none
+
+   -f, --format string   Format (csv|json|table|yaml|compact) (default "table")
+
+The output has one row per cluster member, with the columns ``NAME``,
+``ADDRESS``, ``ROLE``, ``FINGERPRINT`` and ``STATUS``.
+
+``ROLE`` is the member's role in the dqlite database that MicroCeph uses to
+store its own configuration and state. It is not related to the Ceph services
+(such as MON, MGR or OSD) that run on the member; use ``microceph status`` to
+see those. The roles are:
+
+* ``voter``: keeps a copy of the database and takes part in leader elections
+  and in committing changes. A majority of the voters must be reachable for
+  the database to accept changes. A cluster has at most three voters.
+* ``stand-by``: keeps a copy of the database but does not vote. A cluster has
+  at most three stand-by members.
+* ``spare``: does not keep a copy of the database and does not vote.
+* ``PENDING``: the member has just joined or bootstrapped the cluster and has
+  not been given one of the roles above yet. This role is temporary.
+
+Roles are reassigned automatically as members join, leave or become
+unreachable, for example by promoting a ``stand-by`` member to ``voter`` when
+a voter is lost. The role of a member can therefore change over time.
+
+``STATUS`` is the result of a readiness check that the member where you run
+the command sends to the MicroCeph daemon (microcephd) of each member, at the
+address shown in ``ADDRESS``. It reflects the state of that daemon only, not
+of the host or of its Ceph services, so a member can be ``UNREACHABLE`` even
+though it answers ping and its Ceph services are up in ``ceph -s``. The
+statuses are:
+
+* ``ONLINE``: the daemon answered and is ready.
+* ``UNREACHABLE``: the daemon did not answer within 30 seconds, could not be
+  reached at ``ADDRESS`` from the member where you ran the command, or is not
+  ready yet (for example, because it is still starting).
+* ``UPGRADING`` and ``NEEDS UPGRADE``: shown while a refresh is in progress
+  and the members run different MicroCeph versions. ``NEEDS UPGRADE`` marks a
+  member that still runs the older version and must be refreshed, and
+  ``UPGRADING`` marks a member that already runs the new version and waits for
+  the others.
 
 
 ``maintenance``
