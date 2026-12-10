@@ -28,8 +28,7 @@ Add ``-f`` to follow new entries as they arrive. The same entries are available 
    sudo journalctl -u snap.microceph.daemon --since "1 hour ago"
 
 Running ``sudo snap logs microceph`` without a service name shows the journal output of every
-MicroCeph service on the node. On Ubuntu hosts running ``rsyslog``, the journal is also forwarded
-to :file:`/var/log/syslog`.
+MicroCeph service on the node.
 
 The amount of detail in these logs is controlled by the MicroCeph log level, see
 :ref:`change-log-level`.
@@ -45,7 +44,8 @@ for example:
 * :file:`ceph-mgr.{hostname}.log`
 * :file:`ceph-mds.{hostname}.log`
 * :file:`ceph-osd.{id}.log`
-* :file:`ceph-client.radosgw.gateway.log`
+* :file:`ceph-client.radosgw.gateway.log` (the RGW service always runs as
+  ``client.radosgw.gateway``, so this name is the same on every node)
 
 When NFS is enabled, the NFS service writes its log to
 :file:`/var/snap/microceph/common/logs/ganesha/ganesha.log`.
@@ -71,9 +71,10 @@ Log rotation
 
 MicroCeph rotates the files in :file:`/var/snap/microceph/common/logs/` and
 :file:`/var/snap/microceph/common/logs/ganesha/` with ``logrotate``, through the
-``microceph.log-rotate`` snap service. The service runs several times a day and rotates each log
-file at most once a day. Seven rotated files are kept for each log, and all but the most recent
-rotated file are compressed. You don't need to set up log rotation for these files yourself.
+``microceph.log-rotate`` snap service. The service runs four times a day, shortly after 00:00,
+06:00, 12:00 and 18:00, and rotates each log file at most once a day. Seven rotated files are kept
+for each log, and all but the most recent rotated file are compressed. You don't need to set up log
+rotation for these files yourself.
 
 The daemon logs in the systemd journal are not part of this rotation. Their retention follows the
 host's ``journald`` configuration.

@@ -47,7 +47,7 @@ Auditing and centralized logging
   * Configure Ceph logging levels via Ceph configuration options,
     (e.g., ``log_to_file = true``, ``debug_mon``, ``debug_osd``). See :ref:`changing the log level <change-log-level>`
     for how to set log levels. Ceph logs are found in :file:`/var/snap/microceph/common/logs/`, see :ref:`view-logs`.  
-  * microcephd logs to :file:`/var/log/syslog`, see :ref:`changing the log level <change-log-level>` for details on setting log levels.  
+  * microcephd logs to the systemd journal, see :ref:`view-logs` for how to read it and :ref:`changing the log level <change-log-level>` for details on setting log levels.  
 
 * Centralized Logging: Configure host-level standard log shipping mechanisms
   (e.g., rsyslog, journald forwarding) to send Ceph logs, microcephd logs,
