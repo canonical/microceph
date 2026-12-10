@@ -65,6 +65,7 @@ storage running.
    :maxdepth: 1
 
    change-log-level
+   view-logs
    migrate-auto-services
    remove-disk
    perform-cluster-maintenance
