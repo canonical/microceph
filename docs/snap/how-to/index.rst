@@ -66,6 +66,7 @@ storage running.
 
    change-log-level
    migrate-auto-services
+   add-disks
    remove-disk
    perform-cluster-maintenance
    rotate-rgw-tls-certificate
