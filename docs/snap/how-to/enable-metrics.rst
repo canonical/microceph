@@ -76,3 +76,5 @@ The default port used is 9090 hence collected metrics can be observed at ``<prom
 .. figure:: assets/prometheus_console.jpg
 
   A Prometheus console displaying scraped metric from MicroCeph cluster.
+
+To visualise these metrics, follow the :ref:`guide on Grafana dashboards <enable-grafana-dashboards>`.

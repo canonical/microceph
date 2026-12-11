@@ -38,6 +38,7 @@ and adjust client settings for optimal performance.
    enable-service-instances
    integrate-keystone
    enable-metrics
+   enable-grafana-dashboards
    enable-alerts
    rbd-client-cfg
 
