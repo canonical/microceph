@@ -10,6 +10,13 @@ Our Reference section provides technical details about MicroCeph, such
 as reference information about the command line interface and notes on
 major MicroCeph releases.
 
+Object storage
+--------------
+
+.. toctree::
+   :maxdepth: 1
+
+   rgw-s3-authentication
 
 CLI Commands
 ------------
