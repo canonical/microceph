@@ -26,17 +26,31 @@ Before you begin
 Configure RGW
 -------------
 
-On each machine that runs RGW, put the bind account password in a root-owned
-file with mode ``0600``. This example uses
-``/var/snap/microceph/common/rgw-ldap-secret``. Use the same path on every RGW
-machine. ``rgw_ldap_secret`` takes the file path, not the password.
+Before setting the cluster-wide LDAP options, create the bind password file
+at the same path on every machine that runs RGW. Run this example in a root
+Bash shell on each RGW host. It prompts for the password without echoing it
+and writes it to a root-owned file with mode ``0600``.
+
+.. code-block:: bash
+
+   (
+       set +x
+       umask 077
+       IFS= read -rs -p 'LDAP bind password: ' bind_password || exit 1
+       printf '\n'
+       secret_file=/var/snap/microceph/common/rgw-ldap-secret
+       tmp_file=$(mktemp "$secret_file.XXXXXX.tmp") || exit 1
+       trap 'rm -f -- "$tmp_file"' EXIT
+       printf '%s' "$bind_password" > "$tmp_file" &&
+           mv -fT -- "$tmp_file" "$secret_file"
+   )
 
 Run the following commands once, from a MicroCeph cluster member. They set
 options for the gateway service (``client.radosgw.gateway``) in the cluster
 configuration. Replace the URL and the bind account's distinguished name (DN)
 with your own values. The search base DN tells RGW where in the directory to
-look for users. ``uid`` is the username attribute in this example; replace it
-if your directory uses a different attribute.
+look for users. Replace ``uid`` if your directory uses a different username
+attribute. Set ``rgw_ldap_secret`` to the path of the file you created.
 
 .. code-block:: shell
 
@@ -47,9 +61,9 @@ if your directory uses a different attribute.
    sudo microceph.ceph config set client.radosgw.gateway rgw_ldap_dnattr uid
    sudo microceph.ceph config set client.radosgw.gateway rgw_s3_auth_use_ldap true
 
-On each RGW host, restart the service. If you have multiple RGW instances,
-restart them one at a time and check that each is serving requests before
-moving to the next.
+Before restarting, verify that the file at the configured path is owned by
+root and has mode ``0600`` on every RGW host. Restart the RGW instances one at
+a time and check that each is serving requests before moving to the next.
 
 .. code-block:: shell
 
@@ -74,8 +88,9 @@ Verify S3 access
    repeat the request. RGW should reject it; an empty bucket list is not a
    rejection.
 
-If the valid token fails, check that the bind account can find the test user
-with the configured search base and username attribute. Run that check from
-an RGW host to rule out basic network or directory configuration problems.
+On any RGW host where the valid token fails, check that the bind password
+file exists at the configured path and that RGW can read it. From that host,
+check that the bind account can find the test user with the configured search
+base and username attribute.
 
 .. _Ceph's LDAP authentication guide: https://docs.ceph.com/en/tentacle/radosgw/ldap-auth/

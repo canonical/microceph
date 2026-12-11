@@ -17,9 +17,12 @@ Before you begin
 ----------------
 
 - :ref:`Enable RGW with an HTTPS endpoint <enable-service-instances>`.
-- Use an RGW account that can create IAM roles and attach policies to them.
-  If you use web identity, you also need permission to register an OIDC
-  provider in RGW.
+- To set up the role, use an RGW account root user or an IAM user in the account
+  with ``iam:CreateRole`` and ``iam:PutRolePolicy`` permissions. For web identity,
+  the setup user also needs ``iam:CreateOpenIDConnectProvider``. For instructions
+  on creating an account and its root user, see `Ceph's RGW account setup`_.
+  Run its administrative commands with ``sudo microceph.radosgw-admin``. For
+  delegated permissions, see `Ceph's IAM authorization guide`_.
 - If you use web identity, check that RGW can reach the provider's HTTPS
   discovery document and signing keys. The discovery document tells RGW
   where to find the keys it uses to verify tokens.
@@ -27,16 +30,18 @@ Before you begin
 Enable STS
 ----------
 
-Generate a key with ``ceph-authtool --gen-print-key`` on a trusted machine
-with the Ceph utilities installed. The key encrypts and decrypts STS session
+On a trusted machine with the MicroCeph snap installed, generate a key with
+``microceph.ceph-authtool --gen-print-key``. With the standalone Ceph utilities,
+use ``ceph-authtool --gen-print-key``. The key encrypts and decrypts STS session
 tokens. All RGW instances in the same zone must use the same key. In a
 multisite deployment, use the same key in every zone in the realm.
 
 Run the following commands once, in a root Bash shell on a trusted MicroCeph
-cluster member. When prompted, enter the generated key. The prompt does not
-show the key or record it in shell history, but the key is passed to the Ceph
-command and stored in the cluster configuration. Do not share configuration
-output that includes the key.
+cluster member. When prompted, enter the generated key. The prompt keeps the
+key out of shell history and off the screen. Ceph receives the key as a
+command-line argument, so it may be visible in the local process list while
+the command runs. Ceph stores the key in the cluster configuration. Keep
+configuration output that includes the key private.
 
 .. code-block:: bash
 
@@ -53,6 +58,11 @@ moving to the next.
 
    sudo snap restart microceph.rgw
 
+During the rolling restart, requests to issue or use temporary credentials
+may fail on instances that still use the old configuration. After all RGW
+instances have restarted, verify STS on each instance before relying on it
+across the gateway endpoint.
+
 Create a role and request credentials
 -------------------------------------
 
@@ -68,9 +78,9 @@ clients at your RGW HTTPS endpoint, not at AWS.
      ``sts:AssumeRoleWithWebIdentity``, and restrict which identities can
      assume the role using token claims such as ``sub`` (the subject ID).
 
-#. Attach a *permissions policy* that says what the temporary credentials can
-   do. For a test, create two objects in a private bucket and grant
-   ``s3:GetObject`` for only one of them.
+#. Add an inline *permissions policy* to the role that says what the temporary
+   credentials can do. For a test, create two objects in a private bucket and
+   grant ``s3:GetObject`` for only one of them.
 #. Request credentials for the role. Pass the role identifier (ARN) returned
    when you created it. For ``AssumeRole``, sign the request with the allowed
    identity's S3 credentials. For ``AssumeRoleWithWebIdentity``, pass a token
@@ -92,4 +102,6 @@ should download successfully. For the other object, RGW should return
 subject that the trust policy does not allow. RGW should reject the request
 without issuing credentials.
 
+.. _Ceph's RGW account setup: https://docs.ceph.com/en/tentacle/radosgw/account/#account-management
+.. _Ceph's IAM authorization guide: https://docs.ceph.com/en/tentacle/radosgw/iam/#authorization
 .. _Ceph's STS examples: https://docs.ceph.com/en/tentacle/radosgw/STS/#examples
