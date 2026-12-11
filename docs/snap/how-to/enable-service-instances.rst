@@ -110,6 +110,9 @@ Finally, view cluster status again and verify expected changes:
      Services: mds, mgr, mon
      Disks: 0
 
+To configure S3 authentication and temporary role credentials, see
+:ref:`configure-rgw-ldap` and :ref:`configure-rgw-sts`.
+
 Enable an NFS service
 ---------------------
 
