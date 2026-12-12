@@ -8,8 +8,8 @@ S3 authentication and role federation
 
 The standard MicroCeph Tentacle snap supports LDAP authentication and both
 Security Token Service (STS) role APIs for S3. You can enable them together
-in the Ceph Object Gateway (RGW). These settings do not change how users
-sign in to SMB or how Ceph clients authenticate to the cluster.
+in the Ceph Object Gateway (RGW). Ceph clients continue to authenticate to
+the cluster independently of these S3 settings.
 
 .. list-table::
    :header-rows: 1

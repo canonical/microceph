@@ -14,9 +14,14 @@ role options.
 Before you begin
 ----------------
 
-- :ref:`Enable RGW with an HTTPS endpoint <enable-service-instances>`.
+- :ref:`Enable RGW with an HTTPS endpoint <enable-rgw-https>`.
 - Make sure RGW can connect to the LDAP server over TLS (LDAPS) and verify its
-  certificate on every machine that runs RGW.
+  certificate on every RGW host. If the LDAP server uses a private CA, add
+  its certificate to the trust store on each host. See
+  `Install a root CA certificate in the trust store`_.
+  In ``/var/snap/microceph/current/ldaprc`` on each RGW host, set
+  ``TLS_CACERT /etc/ssl/certs/ca-certificates.crt`` and ``TLS_REQCERT demand``
+  so the RGW service uses the host CA bundle and verifies the server certificate.
 - Create a directory service account that can search for user entries. RGW uses
   this account, called the *bind account*, to look up users before checking
   their passwords.
@@ -30,10 +35,11 @@ Configure RGW
 -------------
 
 Before setting the cluster-wide LDAP options, create the bind password file
-at the same path on every machine that runs RGW. Run this example in a root
-Bash shell on each RGW host. It prompts for the password without echoing it
-and writes it to a root-owned file with mode ``0600``. The snap runs the RGW
-service as root, which can read this file.
+at the same path on every machine that runs RGW. Confirm that the snap data
+directory ``/var/snap/microceph/common`` exists on each host. Run this example
+in a root Bash shell on each RGW host. It prompts for the password without
+echoing it and writes it to a root-owned file with mode ``0600``. The snap
+runs the RGW service as root, which can read this file.
 
 .. code-block:: bash
 
@@ -81,12 +87,15 @@ Verify S3 access
 
    The LDAP token contains the user's password. Base64 encoding does not
    encrypt it. Send it only over HTTPS and keep it out of logs and shell
-   history.
+   history. Keep Boto3 debug logging disabled because it can log the access
+   key ID, which contains the token.
 
 #. Generate a token for a test user using `Ceph's LDAP authentication guide`_.
-#. In a terminal with Boto3 installed, run the following command. Replace the
-   endpoint URL with your RGW HTTPS endpoint and enter the token at the prompt.
-   Boto3 uses the token as the access key ID with an empty secret access key.
+#. In a terminal with Boto3 installed, run the following command. If you
+   need to install Boto3, activate a Python virtual environment and run
+   ``python3 -m pip install boto3``. Replace the endpoint URL with your RGW HTTPS
+   endpoint and enter the token at the prompt. Boto3 uses the token as the
+   access key ID with an empty secret access key.
 
    .. code-block:: bash
 
@@ -122,3 +131,4 @@ check that the bind account can find the test user with the configured search
 base and username attribute.
 
 .. _Ceph's LDAP authentication guide: https://docs.ceph.com/en/tentacle/radosgw/ldap-auth/
+.. _Install a root CA certificate in the trust store: https://ubuntu.com/server/docs/how-to/security/install-a-root-ca-certificate-in-the-trust-store/

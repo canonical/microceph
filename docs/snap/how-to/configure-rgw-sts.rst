@@ -16,7 +16,7 @@ caller has a token from an OpenID Connect (OIDC) provider. See
 Before you begin
 ----------------
 
-- :ref:`Enable RGW with an HTTPS endpoint <enable-service-instances>`.
+- :ref:`Enable RGW with an HTTPS endpoint <enable-rgw-https>`.
 - To set up the role, use an RGW account root user or an IAM user in the account
   with ``iam:CreateRole`` and ``iam:PutRolePolicy`` permissions. For web identity,
   the setup user also needs ``iam:CreateOpenIDConnectProvider``. For instructions
@@ -38,18 +38,34 @@ same zone must use the same key. In a multisite deployment, use the same key
 in every zone in the realm.
 
 Run the following commands once, in a root Bash shell on a trusted MicroCeph
-cluster member. When prompted, enter the generated key. The prompt keeps the
-key out of shell history and off the screen. Ceph receives the key as a
-command-line argument, so it may be visible in the local process list while
-the command runs. Ceph stores the key in the cluster configuration. Keep
-configuration output that includes the key private.
+cluster member. Enter the generated key at the hidden prompt. The commands
+send the key to Ceph through standard input, keeping it out of shell history
+and command-line arguments. Ceph stores the key in the cluster configuration.
+Keep configuration output that includes the key private.
 
 .. code-block:: bash
 
-   read -rs -p 'STS key: ' sts_key
-   microceph.ceph config set client.radosgw.gateway rgw_sts_key "$sts_key"
-   unset sts_key
-   microceph.ceph config set client.radosgw.gateway rgw_s3_auth_use_sts true
+   (
+       set +x
+       IFS= read -rs -p 'STS key: ' sts_key || exit 1
+       printf '\n'
+       [[ -n "$sts_key" ]] || exit 1
+       rgw=client.radosgw.gateway
+       saved_key=$(microceph.ceph config get "$rgw" rgw_sts_key) || exit 1
+       if [[ -z "$saved_key" ]]; then
+           printf '[%s]\nrgw_sts_key = %s\n' "$rgw" "$sts_key" |
+               microceph.ceph config assimilate-conf -i - >/dev/null || exit 1
+           saved_key=$(microceph.ceph config get "$rgw" rgw_sts_key) || exit 1
+       fi
+       if [[ "$saved_key" != "$sts_key" ]]; then
+           printf '%s\n' 'The configured STS key does not match the supplied key.' >&2
+           exit 1
+       fi
+       microceph.ceph config set "$rgw" rgw_s3_auth_use_sts true
+   )
+
+The commands preserve an existing key. If the keys differ, verify the
+configured key before enabling STS.
 
 On each RGW host, restart the service. If you have multiple RGW instances,
 restart them one at a time and check that each is serving requests before
@@ -87,6 +103,26 @@ clients at your RGW HTTPS endpoint, not at AWS.
    identity's S3 credentials. For ``AssumeRoleWithWebIdentity``, pass a token
    issued for the registered OIDC client. The web identity request does not
    require an existing S3 access key.
+
+For example, to use ``AssumeRole`` with the AWS CLI, configure an ``rgw-iam``
+profile with the role setup user's credentials and an ``rgw-caller`` profile
+with the trusted S3 identity's credentials. Save the role's trust policy as
+``trust-policy.json`` and its inline permissions policy as
+``permissions-policy.json``. Replace the HTTPS endpoint before running the
+commands.
+
+.. code-block:: bash
+
+   endpoint=https://rgw.example.com
+   role_arn=$(aws iam create-role --profile rgw-iam --region us-east-1 \
+       --endpoint-url "$endpoint" --role-name RGWReadTest \
+       --assume-role-policy-document file://trust-policy.json --query Role.Arn --output text) &&
+   aws iam put-role-policy --profile rgw-iam --region us-east-1 \
+       --endpoint-url "$endpoint" --role-name RGWReadTest --policy-name ReadTestObject \
+       --policy-document file://permissions-policy.json &&
+   aws sts assume-role --profile rgw-caller --region us-east-1 \
+       --endpoint-url "$endpoint" --role-arn "$role_arn" --role-session-name rgw-test \
+       --query Credentials --output json
 
 Verify S3 access
 ----------------

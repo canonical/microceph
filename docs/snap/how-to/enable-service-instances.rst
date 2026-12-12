@@ -110,6 +110,20 @@ Finally, view cluster status again and verify expected changes:
      Services: mds, mgr, mon
      Disks: 0
 
+.. _enable-rgw-https:
+
+Configure the HTTPS listener
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To enable RGW with HTTPS, pass ``--ssl-certificate`` and ``--ssl-private-key``
+to ``microceph enable rgw``. Pass each PEM file's contents as a single base64
+string, which you can generate with ``base64 -w0``. HTTPS listens on port
+443 by default. Use ``--ssl-port`` to select a different port.
+
+Use the hostname covered by the certificate in your RGW endpoint URL. See
+:ref:`rotate-rgw-tls-certificates` for the steps to verify the certificate
+served by RGW.
+
 To configure S3 authentication and temporary role credentials, see
 :ref:`configure-rgw-ldap` and :ref:`configure-rgw-sts`.
 
