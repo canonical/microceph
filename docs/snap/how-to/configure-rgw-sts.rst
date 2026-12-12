@@ -30,11 +30,12 @@ Before you begin
 Enable STS
 ----------
 
-On a trusted machine with the MicroCeph snap installed, generate a key with
-``microceph.ceph-authtool --gen-print-key``. With the standalone Ceph utilities,
-use ``ceph-authtool --gen-print-key``. The key encrypts and decrypts STS session
-tokens. All RGW instances in the same zone must use the same key. In a
-multisite deployment, use the same key in every zone in the realm.
+On a trusted machine, generate a key with
+``microceph.ceph-authtool --gen-print-key``, which is included in the MicroCeph
+snap. With the standalone Ceph utilities, use ``ceph-authtool --gen-print-key``.
+The key encrypts and decrypts STS session tokens. All RGW instances in the
+same zone must use the same key. In a multisite deployment, use the same key
+in every zone in the realm.
 
 Run the following commands once, in a root Bash shell on a trusted MicroCeph
 cluster member. When prompted, enter the generated key. The prompt keeps the
@@ -101,6 +102,24 @@ should download successfully. For the other object, RGW should return
 ``AccessDenied``. Then try to assume the role with an S3 identity or OIDC
 subject that the trust policy does not allow. RGW should reject the request
 without issuing credentials.
+
+Troubleshoot STS
+----------------
+
+- If STS works on only some gateways, check that all RGW instances have
+  restarted and that ``rgw_s3_auth_use_sts`` is set to ``true`` for
+  ``client.radosgw.gateway``. Check that the gateways use the same
+  ``rgw_sts_key``. Keep the key out of shared configuration output.
+- If a role request returns ``AccessDenied``, check that the role's trust
+  policy allows the caller and the requested STS action.
+- If web identity verification fails, check from each RGW host that the
+  provider's discovery document and signing keys are reachable and that RGW
+  trusts the provider's TLS certificate. Check that the token is current and
+  that its issuer and audience match the registered provider and client ID.
+- If STS issues credentials and S3 returns ``AccessDenied`` for an expected
+  operation, check that the client is using all three unexpired credential
+  values and that the role's permissions policy allows the operation on the
+  requested resource.
 
 .. _Ceph's RGW account setup: https://docs.ceph.com/en/tentacle/radosgw/account/#account-management
 .. _Ceph's IAM authorization guide: https://docs.ceph.com/en/tentacle/radosgw/iam/#authorization
