@@ -22,6 +22,9 @@ Before you begin
   In ``/var/snap/microceph/current/ldaprc`` on each RGW host, set
   ``TLS_CACERT /etc/ssl/certs/ca-certificates.crt`` and ``TLS_REQCERT demand``
   so the RGW service uses the host CA bundle and verifies the server certificate.
+  A snap refresh copies this file to the new revision. After refreshing
+  MicroCeph, confirm that both settings are still present at that path on
+  each RGW host.
 - Create a directory service account that can search for user entries. RGW uses
   this account, called the *bind account*, to look up users before checking
   their passwords.
