@@ -22,14 +22,17 @@ Before you begin
   In ``/var/snap/microceph/current/ldaprc`` on each RGW host, set
   ``TLS_CACERT /etc/ssl/certs/ca-certificates.crt`` and ``TLS_REQCERT demand``
   so the RGW service uses the host CA bundle and verifies the server certificate.
-  A snap refresh copies this file to the new revision. After refreshing
-  MicroCeph, confirm that both settings are still present at that path on
-  each RGW host.
+  OpenLDAP looks for ``ldaprc`` in the RGW service's working directory. The
+  snap runs RGW in ``SNAP_DATA``, the revision-specific directory that
+  ``current`` points to. Snapd copies this file to the new revision during
+  a refresh. After refreshing MicroCeph, confirm that both settings are
+  still present at that path on each RGW host. See `Snap revision data`_.
 - Create a directory service account that can search for user entries. RGW uses
   this account, called the *bind account*, to look up users before checking
   their passwords.
-- Check that LDAP usernames in the search scope do not match existing local
-  RGW user IDs. RGW treats a matching directory user as the existing RGW user,
+- List the existing RGW user IDs with ``sudo microceph.radosgw-admin user list``.
+  Check for IDs that match LDAP usernames in the search scope.
+  RGW treats a matching directory user as the existing RGW user,
   giving them access to that user's buckets and objects. Resolve any naming
   conflicts or restrict the LDAP search scope before enabling LDAP
   authentication.
@@ -83,6 +86,10 @@ a time and check that each is serving requests before moving to the next.
 
    sudo snap restart microceph.rgw
 
+During the rolling restart, gateways still using the old configuration may
+reject LDAP tokens. After each gateway restarts, verify LDAP authentication
+with a valid token as described below.
+
 Verify S3 access
 ----------------
 
@@ -135,3 +142,4 @@ base and username attribute.
 
 .. _Ceph's LDAP authentication guide: https://docs.ceph.com/en/tentacle/radosgw/ldap-auth/
 .. _Install a root CA certificate in the trust store: https://ubuntu.com/server/docs/how-to/security/install-a-root-ca-certificate-in-the-trust-store/
+.. _Snap revision data: https://snapcraft.io/docs/explanation/how-snaps-work/revisions/#data-management

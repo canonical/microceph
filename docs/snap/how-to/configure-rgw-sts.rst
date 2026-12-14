@@ -41,7 +41,8 @@ Run the following commands once, in a root Bash shell on a trusted MicroCeph
 cluster member. Enter the generated key at the hidden prompt. The commands
 send the key to Ceph through standard input, keeping it out of shell history
 and command-line arguments. Ceph stores the key in the cluster configuration.
-Keep configuration output that includes the key private.
+Keep configuration output that includes the key private. Some Tentacle
+releases return ``sts`` as the default when no key has been configured.
 
 .. code-block:: bash
 
@@ -52,7 +53,7 @@ Keep configuration output that includes the key private.
        [[ -n "$sts_key" ]] || exit 1
        rgw=client.radosgw.gateway
        saved_key=$(microceph.ceph config get "$rgw" rgw_sts_key) || exit 1
-       if [[ -z "$saved_key" ]]; then
+       if [[ -z "$saved_key" || "$saved_key" == "sts" ]]; then
            printf '[%s]\nrgw_sts_key = %s\n' "$rgw" "$sts_key" |
                microceph.ceph config assimilate-conf -i - >/dev/null || exit 1
            saved_key=$(microceph.ceph config get "$rgw" rgw_sts_key) || exit 1
@@ -79,6 +80,15 @@ During the rolling restart, requests to issue or use temporary credentials
 may fail on instances that still use the old configuration. After all RGW
 instances have restarted, verify STS on each instance before relying on it
 across the gateway endpoint.
+
+To rotate a key set by this procedure, pause requests that issue or use
+temporary credentials across the gateways that share the key. In a root Bash
+shell, remove the old key with
+``microceph.ceph config rm client.radosgw.gateway rgw_sts_key``. Run the key
+setup above with the same replacement key on each cluster in the realm,
+then restart the gateways and verify STS before resuming traffic. Replacing
+the key invalidates existing session tokens. Clients must request fresh
+temporary credentials.
 
 Create a role and request credentials
 -------------------------------------
