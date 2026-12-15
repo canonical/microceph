@@ -124,6 +124,10 @@ jobs:
             suite: api-tests
             args: --variable XTRACE:True
 
+          - id: auth-rotation-tests
+            name: Test CephX auth key rotation (single and multi node)
+            suite: auth-rotation-tests
+
           - id: single-system-tests
             name: Single node with encryption
             suite: single-system-tests

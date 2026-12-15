@@ -474,7 +474,7 @@ func (s *osdSuite) TestUpdateFailureDomainAdoptedClusterNoAutoRules() {
 	// is not an auto rule, so the default update goes through.
 	addDefaultRuleLookupExpectations(r, "1", "replicated_rule")
 	r.On("RunCommand", tests.CmdAny("ceph", 5)...).Return(`{"rule_id": 2}`, nil).Once() // dump host
-	r.On("RunCommand", tests.CmdAny("ceph", 7)...).Return("ok", nil).Once() // config set default
+	r.On("RunCommand", tests.CmdAny("ceph", 7)...).Return("ok", nil).Once()             // config set default
 
 	common.ProcessExec = r
 
@@ -513,16 +513,16 @@ func (s *osdSuite) TestUpdateFailureDomainLegacyClusterStuckAtOsd() {
 
 	// switchFailureDomain("osd", "host"): create the missing host rule, set
 	// it as default, then migrate the pool on the osd rule.
-	r.On("RunCommand", tests.CmdAny("ceph", 7)...).Return("ok", nil).Once()                // create-replicated host
+	r.On("RunCommand", tests.CmdAny("ceph", 7)...).Return("ok", nil).Once() // create-replicated host
 	// staleness guard: the default is still the osd rule.
 	addDefaultRuleLookupExpectations(r, "1", "microceph_auto_osd")
-	r.On("RunCommand", tests.CmdAny("ceph", 5)...).Return(`{"rule_id": 2}`, nil).Once()    // dump host
-	r.On("RunCommand", tests.CmdAny("ceph", 7)...).Return("ok", nil).Once()                // config set default
-	r.On("RunCommand", tests.CmdAny("ceph", 5)...).Return(`{"rule_id": 1}`, nil).Once()    // dump osd
+	r.On("RunCommand", tests.CmdAny("ceph", 5)...).Return(`{"rule_id": 2}`, nil).Once()                           // dump host
+	r.On("RunCommand", tests.CmdAny("ceph", 7)...).Return("ok", nil).Once()                                       // config set default
+	r.On("RunCommand", tests.CmdAny("ceph", 5)...).Return(`{"rule_id": 1}`, nil).Once()                           // dump osd
 	r.On("RunCommand", tests.CmdAny("ceph", 5)...).Return(`[{"pool_name":"foopool","crush_rule":1}]`, nil).Once() // pool ls detail
 	// staleness guard: the pool is still on the osd rule.
 	addPoolGetRuleExpectations(r, "foopool", "microceph_auto_osd")
-	r.On("RunCommand", tests.CmdAny("ceph", 6)...).Return("ok", nil).Once()                // pool set foopool
+	r.On("RunCommand", tests.CmdAny("ceph", 6)...).Return("ok", nil).Once() // pool set foopool
 
 	common.ProcessExec = r
 
