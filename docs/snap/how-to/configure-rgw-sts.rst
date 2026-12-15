@@ -82,8 +82,12 @@ instances have restarted, verify STS on each instance before relying on it
 across the gateway endpoint.
 
 To rotate a key set by this procedure, pause requests that issue or use
-temporary credentials across the gateways that share the key. In a root Bash
-shell, remove the old key with
+temporary credentials across the gateways that share the key. For example,
+drain each affected gateway from the client-facing load balancer and wait
+for active requests to finish. Pause requests from clients that connect
+directly to those gateways as well.
+
+In a root Bash shell, remove the old key with
 ``microceph.ceph config rm client.radosgw.gateway rgw_sts_key``. Run the key
 setup above with the same replacement key on each cluster in the realm,
 then restart the gateways and verify STS before resuming traffic. Replacing

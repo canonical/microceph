@@ -19,7 +19,8 @@ Before you begin
   certificate on every RGW host. If the LDAP server uses a private CA, add
   its certificate to the trust store on each host. See
   `Install a root CA certificate in the trust store`_.
-  In ``/var/snap/microceph/current/ldaprc`` on each RGW host, set
+  On each RGW host, create ``/var/snap/microceph/current/ldaprc`` if it is
+  missing. In that file, set
   ``TLS_CACERT /etc/ssl/certs/ca-certificates.crt`` and ``TLS_REQCERT demand``
   so the RGW service uses the host CA bundle and verifies the server certificate.
   OpenLDAP looks for ``ldaprc`` in the RGW service's working directory. The
