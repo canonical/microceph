@@ -105,10 +105,18 @@ member on a revoked key. Check where it stopped with:
 
 What to repair depends on how far the rotation got:
 
-- **A member did not receive the replacement key** (the blocker says a member
-  "did not confirm deployment"): the old key is still active everywhere —
-  nothing was committed. Repair the member (cluster membership, snap
-  services) and re-run the rotation.
+- **A member did not receive the replacement key** (the run fails while
+  staging, before any commit): nothing is explicitly committed, so the old
+  key is still active — *for now*. The pending key already exists in the
+  cluster's auth database, and Ceph promotes it to the active position the
+  first time a consumer that received it authenticates with it (first-use
+  promotion). Until the rotation is re-run, avoid restarting consumers of
+  the staged credential: a staged member that restarts promotes the key,
+  and from then on any member still holding the old keyring loses access on
+  *its* next restart — its fresh authentication with the retired key is
+  rejected. Repair the cause of the staging failure and re-run the rotation
+  promptly: it restages the key on every consumer, commits, and reloads
+  them all, restoring access for any member that lost it.
 - **A member received the key but its service did not reload** (the blocker
   says a member "did not activate", or that activation failed): the
   replacement keyring is already on that member's disk. Fix what prevented

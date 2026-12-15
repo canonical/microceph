@@ -131,6 +131,7 @@ var (
 	clientConsumerMembersFunc          = clientConsumerMembers
 	memberConsumesEntityFunc           = memberConsumesEntity
 	getServicesFunc                    = database.GetServices
+	getGroupedServicesFunc             = database.GetGroupedServices
 	deployClientKeyringsLocallyFunc    = deployClientKeyringsLocally
 	distributeClientKeyringsFunc       = distributeClientKeyrings
 	confirmEntitySessionUptakeFunc     = confirmEntitySessionUptake
@@ -1064,11 +1065,13 @@ func clientConsumerMembers(ctx context.Context, s interfaces.StateInterface, ent
 }
 
 // nfsServerPlacementActive reports whether a client.nfs.* entity is the
-// server credential of a current NFS placement: EnableNFS creates it as
-// client.nfs.<cluster-id>.<hostname> for the member running the service, so
-// the trailing component must name a member that currently runs NFS. Any
-// other client.nfs.* entity is NOT a placement credential — notably the
-// export credentials that 'ceph nfs export create cephfs' creates as
+// server credential of a current NFS placement. EnableNFS creates the
+// credential as client.nfs.<cluster-id>.<hostname> and records the placement
+// in the grouped_services table (service 'nfs', group ID = cluster ID,
+// member = hostname — NOT the plain services table), so the entity is
+// managed exactly when that row exists. Any other client.nfs.* entity is
+// NOT a placement credential — notably the export credentials that
+// 'ceph nfs export create cephfs' creates as
 // client.nfs.<cluster-id>.<fs-name>.<hash>: they name no member, and their
 // key lives in the mgr's NFS export configuration rather than in a member's
 // ganesha keyring, so rotating them here would demand deployment from a
@@ -1081,16 +1084,33 @@ func nfsServerPlacementActive(ctx context.Context, s interfaces.StateInterface, 
 		return true, nil
 	}
 
+	// Cluster IDs may contain dots (NFSClusterIDRegex) but member names may
+	// not, so the hostname is the last dot-separated component and the
+	// cluster ID everything before it.
 	remainder := strings.TrimPrefix(norm, "client.nfs.")
 	parts := strings.Split(remainder, ".")
+	if len(parts) < 2 {
+		return false, nil
+	}
 	member := parts[len(parts)-1]
+	clusterID := strings.Join(parts[:len(parts)-1], ".")
 
-	members, err := membersRunningService(ctx, s, "nfs")
+	service := "nfs"
+	var matches []database.GroupedService
+	err := s.ClusterState().Database().Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		matches, err = getGroupedServicesFunc(ctx, tx, database.GroupedServiceFilter{
+			Service: &service,
+			GroupID: &clusterID,
+			Member:  &member,
+		})
+		return err
+	})
 	if err != nil {
 		return false, fmt.Errorf("failed to verify the NFS placement of %s: %w", norm, err)
 	}
 
-	return slices.Contains(members, member), nil
+	return len(matches) > 0, nil
 }
 
 // memberConsumesEntity reports whether this member consumes the client
@@ -1826,7 +1846,11 @@ func DisallowInsecureLegacyCiphers(ctx context.Context, targetKeyType string) er
 
 // Complete the rotation by disallowing legacy insecure ciphers.
 // Also updates the persistent database state to completed.
-func FinalizeAuthRotation(ctx context.Context, s interfaces.StateInterface, targetKeyType string) error {
+// lockToken identifies the worker's hold on the rotation lock: the
+// completion write is verified against it so a worker that lost the lock to
+// a newer attempt cannot mark the NEW attempt's operation completed — a CLI
+// polling the record would report success for an operation still running.
+func FinalizeAuthRotation(ctx context.Context, s interfaces.StateInterface, targetKeyType string, lockToken func() int64) error {
 	err := disallowInsecureLegacyCiphersFunc(ctx, targetKeyType)
 	if err != nil {
 		return err
@@ -1842,7 +1866,17 @@ func FinalizeAuthRotation(ctx context.Context, s interfaces.StateInterface, targ
 			rec.Stage = database.AuthRotationStageFinishSafely
 			rec.Blocker = ""
 			rec.Detail = ""
-			return database.SetAuthRotation(ctx, tx, *rec)
+			if lockToken == nil {
+				return database.SetAuthRotation(ctx, tx, *rec)
+			}
+			written, err := database.PersistRotationRecordIfLocked(ctx, tx, lockToken(), *rec)
+			if err != nil {
+				return err
+			}
+			if !written {
+				return fmt.Errorf("rotation lock no longer held by this worker; not marking the rotation completed (a newer attempt owns the record)")
+			}
+			return nil
 		})
 		if err != nil {
 			return fmt.Errorf("failed to update auth rotation state to completed: %w", err)
@@ -1971,26 +2005,21 @@ func authStageIndex(stage string) int {
 func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, rec *database.AuthRotationRecord, resolvedKeyType string, lockToken func() int64) (*database.AuthRotationRecord, error) {
 	progress := parseAuthRotationProgress(rec.StepProgress)
 
-	// Helper to update database stage (carrying the current progress payload).
-	setStage := func(stage string) error {
+	// Helper to update the database stage (carrying the current progress
+	// payload). Every record write goes through the lock-checked path: a
+	// worker that lost the lock to a newer attempt must not move that
+	// attempt's record.
+	setStage := func(stage string) {
 		rec.Stage = stage
 		rec.StepProgress = progress.String()
-		if s != nil && s.ClusterState() != nil && s.ClusterState().Database() != nil {
-			return s.ClusterState().Database().Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-				return database.SetAuthRotationStage(ctx, tx, stage, rec.StepProgress)
-			})
-		}
-		return nil
+		persistRotationRecord(ctx, s, lockToken, rec)
 	}
 
-	// Helper to persist mid-stage progress updates without touching the stage.
+	// Helper to persist mid-stage progress updates without touching the
+	// stage (lock-checked like every other record write).
 	saveProgress := func() {
 		rec.StepProgress = progress.String()
-		if s != nil && s.ClusterState() != nil && s.ClusterState().Database() != nil {
-			_ = s.ClusterState().Database().Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-				return database.SetAuthRotationStage(ctx, tx, rec.Stage, rec.StepProgress)
-			})
-		}
+		persistRotationRecord(ctx, s, lockToken, rec)
 	}
 
 	// checkpointProgress persists in-stage progress through the lock-checked
@@ -2029,7 +2058,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 
 	// Stage 1: Readiness checks
 	if shouldRun(database.AuthRotationStageReadiness) {
-		_ = setStage(database.AuthRotationStageReadiness)
+		setStage(database.AuthRotationStageReadiness)
 		err := checkAuthRotationReadinessFunc(ctx, s, resolvedKeyType)
 		if err != nil {
 			return failRun("readiness check failed", err)
@@ -2038,7 +2067,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 
 	// Stage 2: Prepare auth (Upstream steps 1-2)
 	if shouldRun(database.AuthRotationStagePrepareAuth) {
-		_ = setStage(database.AuthRotationStagePrepareAuth)
+		setStage(database.AuthRotationStagePrepareAuth)
 		err := prepareAuthRotationFunc(ctx, resolvedKeyType)
 		if err != nil {
 			return failRun("auth preparation failed", err)
@@ -2047,7 +2076,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 
 	// Stage 3: Rotate daemons (Upstream step 3)
 	if shouldRun(database.AuthRotationStageRotateDaemons) {
-		_ = setStage(database.AuthRotationStageRotateDaemons)
+		setStage(database.AuthRotationStageRotateDaemons)
 		err := rotateDaemonsFunc(ctx, s, resolvedKeyType, progress, checkpointProgress)
 		if err != nil {
 			return failRun("daemon key rotation failed", err)
@@ -2057,7 +2086,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 
 	// Stage 4: Activate and check (Upstream step 4)
 	if shouldRun(database.AuthRotationStageActivateAndCheck) {
-		_ = setStage(database.AuthRotationStageActivateAndCheck)
+		setStage(database.AuthRotationStageActivateAndCheck)
 		err := activateAndCheckFunc(ctx, resolvedKeyType)
 		if err != nil {
 			return failRun("daemon activation check failed", err)
@@ -2066,7 +2095,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 
 	// Stage 5: Switch service authentication (Upstream step 5)
 	if shouldRun(database.AuthRotationStageSwitchServiceAuth) {
-		_ = setStage(database.AuthRotationStageSwitchServiceAuth)
+		setStage(database.AuthRotationStageSwitchServiceAuth)
 		err := switchServiceAuthenticationFunc(ctx, resolvedKeyType)
 		if err != nil {
 			return failRun("service auth switch failed", err)
@@ -2075,7 +2104,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 
 	// Stage 6: Prevent new insecure keys (Upstream steps 6-7)
 	if shouldRun(database.AuthRotationStagePreventInsecureKeys) {
-		_ = setStage(database.AuthRotationStagePreventInsecureKeys)
+		setStage(database.AuthRotationStagePreventInsecureKeys)
 		err := preventNewInsecureKeysFunc(ctx, resolvedKeyType)
 		if err != nil {
 			return failRun("insecure key prevention failed", err)
@@ -2084,7 +2113,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 
 	// Stage 7: Rotate client credentials (Upstream step 9)
 	if shouldRun(database.AuthRotationStageRotateClients) {
-		_ = setStage(database.AuthRotationStageRotateClients)
+		setStage(database.AuthRotationStageRotateClients)
 		clientResult, err := rotateManagedClientsFunc(ctx, s, resolvedKeyType, progress, checkpointProgress)
 		if err != nil {
 			return failRun("client key rotation failed", err)
@@ -2107,7 +2136,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 	// client.admin still holds one would lock out its holders (including
 	// MicroCeph itself).
 	if shouldRun(database.AuthRotationStageFinishSafely) {
-		_ = setStage(database.AuthRotationStageFinishSafely)
+		setStage(database.AuthRotationStageFinishSafely)
 		err := ensureAdminReadyForFinish(ctx, resolvedKeyType)
 		if err != nil {
 			rec.State = database.AuthRotationStateBlocked
@@ -2117,7 +2146,7 @@ func runAuthRotationPipeline(ctx context.Context, s interfaces.StateInterface, r
 			return rec, nil
 		}
 
-		err = finalizeAuthRotationFunc(ctx, s, resolvedKeyType)
+		err = finalizeAuthRotationFunc(ctx, s, resolvedKeyType, lockToken)
 		if err != nil {
 			return failRun("safe finalization failed", err)
 		}
@@ -2187,25 +2216,21 @@ func AbortAuthRotation(ctx context.Context, s interfaces.StateInterface) (*datab
 func runSingleClientRotation(ctx context.Context, s interfaces.StateInterface, rec *database.AuthRotationRecord, requestedClient string, resolvedKeyType string, lockToken func() int64) (*database.AuthRotationRecord, error) {
 	dedicated := rec.ClientName == requestedClient
 
-	// Helper to update database stage
-	setStage := func(stage string) error {
+	// Helper to update the database stage through the lock-checked path (a
+	// worker that lost the lock must not move the new owner's record).
+	setStage := func(stage string) {
 		rec.Stage = stage
-		if s != nil && s.ClusterState() != nil && s.ClusterState().Database() != nil {
-			return s.ClusterState().Database().Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
-				return database.SetAuthRotationStage(ctx, tx, stage, rec.StepProgress)
-			})
-		}
-		return nil
+		persistRotationRecord(ctx, s, lockToken, rec)
 	}
 
 	var rotateErr error
 	if requestedClient == "client.admin" {
 		if dedicated {
-			_ = setStage(database.AuthRotationStageProtectAdmin)
+			setStage(database.AuthRotationStageProtectAdmin)
 		}
 		rotateErr = rotateAdminKeyFunc(ctx, s, resolvedKeyType)
 	} else {
-		_ = setStage(database.AuthRotationStageRotateClients)
+		setStage(database.AuthRotationStageRotateClients)
 		rotateErr = rotateSingleClientKeyFunc(ctx, s, requestedClient, resolvedKeyType)
 	}
 	if rotateErr != nil {

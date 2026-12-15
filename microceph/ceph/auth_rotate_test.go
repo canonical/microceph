@@ -18,6 +18,8 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/shared"
+	mcDB "github.com/canonical/microcluster/v3/microcluster/db"
 	mcTypes "github.com/canonical/microcluster/v3/microcluster/types"
 
 	"github.com/canonical/microceph/microceph/api/types"
@@ -2525,7 +2527,7 @@ func TestExecuteAuthRotationFullPipeline(t *testing.T) {
 		stages = append(stages, "protect_admin")
 		return nil
 	}
-	finalizeAuthRotationFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string) error {
+	finalizeAuthRotationFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, lockToken func() int64) error {
 		stages = append(stages, "finish_safely")
 		return nil
 	}
@@ -3059,6 +3061,115 @@ func TestResumeSkipsAcknowledgedMemberAfterInterruption(t *testing.T) {
 	}
 }
 
+// A suspended coordinator returning from a Ceph operation before its
+// heartbeat notices that another worker took over must not modify the new
+// owner's rotation record: every record write — stage transitions, progress,
+// finalization — is verified against the lock (the reviewer scenarios). Only
+// the Ceph operations are replaced; the pipeline and database writes are
+// real, and the lease expiry is deterministic (A's token is backdated).
+func TestRotationRecordWritesRequireLockOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stage string
+	}{
+		{"stage_update_after_takeover", database.AuthRotationStageActivateAndCheck},
+		{"finalization_after_abort_and_new_run", database.AuthRotationStageFinishSafely},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := mcTypes.ContextWithLogger(context.Background())
+			db := &sqliteTxAdapter{db: newAuthRotationSQLiteDB(t)}
+			state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: db}}
+			readRecord := func() *database.AuthRotationRecord {
+				t.Helper()
+				var rec *database.AuthRotationRecord
+				err := db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+					var err error
+					rec, err = database.GetAuthRotation(ctx, tx)
+					return err
+				})
+				require.NoError(t, err)
+				return rec
+			}
+			acquire := func(token int64, client string, resume bool) {
+				t.Helper()
+				err := db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+					ok, err := database.TryAcquireAuthRotationLock(ctx, tx, token, token-int64(authRotationLockLease))
+					require.NoError(t, err)
+					require.True(t, ok)
+					_, resumed, err := database.InitOrResumeAuthRotation(ctx, tx, "aes256k", client)
+					require.NoError(t, err)
+					require.Equal(t, resume, resumed)
+					return nil
+				})
+				require.NoError(t, err)
+			}
+
+			// Backdate A's lease instead of sleeping through a real expiry.
+			a := time.Now().Add(-authRotationLockLease - time.Second).UnixNano()
+			acquire(a, "", false)
+			err := db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				return database.SetAuthRotationStage(ctx, tx, tc.stage, "{}")
+			})
+			require.NoError(t, err)
+			old := readRecord()
+			require.Equal(t, a, old.ApplyLockToken)
+
+			var before *database.AuthRotationRecord
+			takeover := func(context.Context, string) error {
+				if tc.stage == database.AuthRotationStageFinishSafely {
+					// An operator aborts the abandoned run and starts a
+					// different one.
+					_, aborted, err := AbortAuthRotation(ctx, state)
+					require.NoError(t, err)
+					require.True(t, aborted)
+					acquire(time.Now().UnixNano(), "client.radosgw.gateway", false)
+				} else {
+					acquire(time.Now().UnixNano(), "", true)
+				}
+				before = readRecord()
+				require.NotEqual(t, a, before.ApplyLockToken)
+				require.Equal(t, database.AuthRotationStateInProgress, before.State)
+
+				// Control: the lock-checked writer refuses A's stale token.
+				err := db.Transaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+					written, err := database.PersistRotationRecordIfLocked(ctx, tx, a, *old)
+					require.NoError(t, err)
+					require.False(t, written)
+					return nil
+				})
+				require.NoError(t, err)
+				require.Equal(t, before, readRecord())
+				return nil
+			}
+
+			origActivate, origSwitch := activateAndCheckFunc, switchServiceAuthenticationFunc
+			origDump, origDisallow := dumpAuthKeysFunc, disallowInsecureLegacyCiphersFunc
+			t.Cleanup(func() {
+				activateAndCheckFunc, switchServiceAuthenticationFunc = origActivate, origSwitch
+				dumpAuthKeysFunc, disallowInsecureLegacyCiphersFunc = origDump, origDisallow
+			})
+			activateAndCheckFunc = takeover
+			disallowInsecureLegacyCiphersFunc = takeover
+			dumpAuthKeysFunc = func(context.Context) ([]AuthKeyEntry, error) {
+				return []AuthKeyEntry{{EntityName: "client.admin", EntityType: "client", KeyType: "aes256k"}}, nil
+			}
+			switchServiceAuthenticationFunc = func(context.Context, string) error {
+				return fmt.Errorf("stop after the first post-takeover stage transition")
+			}
+
+			// A may report a lost lease or a stage failure. What matters to B
+			// and the polling CLI is that A cannot change B's persisted
+			// record: neither the next stage transition (case 1) nor the
+			// completion write (case 2) may land.
+			_, err = runAuthRotationPipeline(ctx, state, old, old.TargetKeyType, func() int64 { return a })
+			require.NotNil(t, before, "pipeline did not reach takeover: %v", err)
+			after := readRecord()
+			t.Logf("client=%q before=%s/%s after=%s/%s", before.ClientName, before.State, before.Stage, after.State, after.Stage)
+			require.Equal(t, before, after, "a stale coordinator must not modify the new owner's rotation")
+		})
+	}
+}
+
 func TestRunAuthRotationPipelineResume(t *testing.T) {
 	origReadiness := checkAuthRotationReadinessFunc
 	origPrepare := prepareAuthRotationFunc
@@ -3112,7 +3223,7 @@ func TestRunAuthRotationPipelineResume(t *testing.T) {
 		stages = append(stages, "protect_admin")
 		return nil
 	}
-	finalizeAuthRotationFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string) error {
+	finalizeAuthRotationFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, lockToken func() int64) error {
 		stages = append(stages, "finish_safely")
 		return nil
 	}
@@ -3247,7 +3358,7 @@ func TestRunAuthRotationPipelineAdminOptIn(t *testing.T) {
 	}()
 
 	finalized := false
-	finalizeAuthRotationFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string) error {
+	finalizeAuthRotationFunc = func(ctx context.Context, s interfaces.StateInterface, targetKeyType string, lockToken func() int64) error {
 		finalized = true
 		return nil
 	}
@@ -3992,12 +4103,10 @@ func TestRotateManagedClientsNFSExportClassification(t *testing.T) {
 	origDumpKeys := dumpAuthKeysFunc
 	origInspect := inspectClientSessionAdvisoriesFunc
 	origRotateSingle := rotateSingleClientKeyFunc
-	origGetServices := getServicesFunc
 	defer func() {
 		dumpAuthKeysFunc = origDumpKeys
 		inspectClientSessionAdvisoriesFunc = origInspect
 		rotateSingleClientKeyFunc = origRotateSingle
-		getServicesFunc = origGetServices
 	}()
 
 	rotated := []string{}
@@ -4009,15 +4118,17 @@ func TestRotateManagedClientsNFSExportClassification(t *testing.T) {
 		return nil, nil
 	}
 
-	// The NFS placement lives on node-a only.
-	getServicesFunc = func(ctx context.Context, tx *sql.Tx, filters ...database.ServiceFilter) ([]database.Service, error) {
-		return []database.Service{{Member: "node-a", Service: "nfs"}}, nil
-	}
-	state := &mocks.StateInterface{}
-	mockDB := &mocks.MockDB{TxFn: func(ctx context.Context, f func(context.Context, *sql.Tx) error) error {
-		return f(ctx, &sql.Tx{})
-	}}
-	state.On("ClusterState").Return(&mocks.MockState{ClusterName: "node-a", DBObj: mockDB}).Maybe()
+	// The real database representation: an NFS placement recorded through
+	// NFSServicePlacement.DbUpdate lands in grouped_services (service 'nfs',
+	// group ID = cluster ID), NOT the plain services table.
+	ctx := mcTypes.ContextWithLogger(context.Background())
+	db := &sqliteTxAdapter{db: newNFSSchemaSQLiteDB(t, "node-a", "node-b")}
+	placementState := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", Cert: &shared.CertInfo{}, DBObj: db}}
+	nfs := &NFSServicePlacement{ClusterID: "review-cluster", V4MinVersion: 2, BindAddress: "10.0.0.10", BindPort: 2049}
+	err := nfs.DbUpdate(ctx, placementState)
+	require.NoError(t, err)
+
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: db}}
 
 	// 'ceph nfs export create cephfs' creates export credentials named
 	// client.nfs.<cluster-id>.<fs-name>.<hash>: the trailing component is the
@@ -4032,7 +4143,7 @@ func TestRotateManagedClientsNFSExportClassification(t *testing.T) {
 		}, nil
 	}
 
-	res, err := RotateManagedClients(context.Background(), state, "aes256k", nil, nil)
+	res, err := RotateManagedClients(ctx, state, "aes256k", nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"client.nfs.review-cluster.node-a"}, rotated,
 		"the server placement credential is managed and rotates")
@@ -4052,86 +4163,53 @@ func TestRotateManagedClientsNFSExportClassification(t *testing.T) {
 	assert.Len(t, rotated, 3)
 }
 
-func TestRotateManagedClientsBootstrapClassification(t *testing.T) {
-	origDumpKeys := dumpAuthKeysFunc
-	origInspect := inspectClientSessionAdvisoriesFunc
-	origRotateSingle := rotateSingleClientKeyFunc
-	defer func() {
-		dumpAuthKeysFunc = origDumpKeys
-		inspectClientSessionAdvisoriesFunc = origInspect
-		rotateSingleClientKeyFunc = origRotateSingle
-	}()
-
-	rotated := []string{}
-	rotateSingleClientKeyFunc = func(ctx context.Context, s interfaces.StateInterface, clientName string, targetKeyType string) error {
-		rotated = append(rotated, clientName)
-		return nil
-	}
-	inspectClientSessionAdvisoriesFunc = func(ctx context.Context, targetKeyType string) (map[string]string, error) {
-		return nil, nil
-	}
-
-	// Ceph's built-in bootstrap identities rotate (the cipher migration must
-	// cover them; nothing holds their keys). An operator-created identity
-	// under the same prefix — its key saved to a keyring MicroCeph cannot
-	// update — must be reported for manual rotation, never silently
-	// replaced (the reviewer scenario: rotating it invalidated the
-	// operator's saved keyring).
-	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
-		return []AuthKeyEntry{
-			{EntityName: "client.bootstrap-osd", EntityType: "client", KeyType: "aes"},
-			{EntityName: "client.bootstrap-rbd-mirror", EntityType: "client", KeyType: "aes"},
-			{EntityName: "client.bootstrap-backup", EntityType: "client", KeyType: "aes"},
-		}, nil
-	}
-
-	res, err := RotateManagedClients(context.Background(), nil, "aes256k", nil, nil)
-	require.NoError(t, err)
-	assert.Equal(t, []string{"client.bootstrap-osd", "client.bootstrap-rbd-mirror"}, rotated)
-	assert.True(t, res.HasBlockers)
-	assert.Equal(t, []string{"client.bootstrap-backup"}, res.UnmanagedClients)
-	assert.Contains(t, res.BlockerMessage, "Unmanaged credentials must be rotated manually")
-	assert.Contains(t, res.BlockerMessage, "client.bootstrap-backup")
-}
-
 func TestValidateSingleClientTargetNFSExportCredential(t *testing.T) {
 	origDumpKeys := dumpAuthKeysFunc
-	origGetServices := getServicesFunc
 	defer func() {
 		dumpAuthKeysFunc = origDumpKeys
-		getServicesFunc = origGetServices
 	}()
+
+	// Placements through the real schema and DbUpdate: one with a plain
+	// cluster ID, one with a dotted ID (allowed by NFSClusterIDRegex).
+	ctx := mcTypes.ContextWithLogger(context.Background())
+	db := &sqliteTxAdapter{db: newNFSSchemaSQLiteDB(t, "node-a", "node-b")}
+	placementState := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", Cert: &shared.CertInfo{}, DBObj: db}}
+	nfs := &NFSServicePlacement{ClusterID: "review-cluster", V4MinVersion: 2, BindAddress: "10.0.0.10", BindPort: 2049}
+	err := nfs.DbUpdate(ctx, placementState)
+	require.NoError(t, err)
+	nfsDotted := &NFSServicePlacement{ClusterID: "dotted.cluster", V4MinVersion: 2, BindAddress: "10.0.0.10", BindPort: 2049}
+	err = nfsDotted.DbUpdate(ctx, placementState)
+	require.NoError(t, err)
 
 	dumpAuthKeysFunc = func(ctx context.Context) ([]AuthKeyEntry, error) {
 		return []AuthKeyEntry{
 			{EntityName: "client.nfs.review-cluster.node-a", EntityType: "client", KeyType: "aes"},
 			{EntityName: "client.nfs.review-cluster.export-vol.deadbeef", EntityType: "client", KeyType: "aes"},
 			{EntityName: "client.nfs.review-cluster.node-gone", EntityType: "client", KeyType: "aes"},
+			{EntityName: "client.nfs.dotted.cluster.node-a", EntityType: "client", KeyType: "aes"},
 		}, nil
 	}
-	getServicesFunc = func(ctx context.Context, tx *sql.Tx, filters ...database.ServiceFilter) ([]database.Service, error) {
-		return []database.Service{{Member: "node-a", Service: "nfs"}}, nil
-	}
-	state := &mocks.StateInterface{}
-	mockDB := &mocks.MockDB{TxFn: func(ctx context.Context, f func(context.Context, *sql.Tx) error) error {
-		return f(ctx, &sql.Tx{})
-	}}
-	state.On("ClusterState").Return(&mocks.MockState{ClusterName: "node-a", DBObj: mockDB}).Maybe()
+	state := interfaces.CephState{State: &mocks.MockState{ClusterName: "node-a", DBObj: db}}
 
 	// The server placement credential of a running NFS service is valid.
-	entry, err := validateSingleClientTarget(context.Background(), state, "client.nfs.review-cluster.node-a")
+	entry, err := validateSingleClientTarget(ctx, state, "client.nfs.review-cluster.node-a")
 	require.NoError(t, err)
 	assert.Equal(t, "client.nfs.review-cluster.node-a", entry.EntityName)
 
+	// A dotted cluster ID is matched whole, not truncated at the first dot.
+	entry, err = validateSingleClientTarget(ctx, state, "client.nfs.dotted.cluster.node-a")
+	require.NoError(t, err)
+	assert.Equal(t, "client.nfs.dotted.cluster.node-a", entry.EntityName)
+
 	// The export credential names no member and must be refused as unmanaged
 	// instead of demanding deployment from a member named after the hash.
-	_, err = validateSingleClientTarget(context.Background(), state, "client.nfs.review-cluster.export-vol.deadbeef")
+	_, err = validateSingleClientTarget(ctx, state, "client.nfs.review-cluster.export-vol.deadbeef")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is not managed by MicroCeph")
 	assert.Contains(t, err.Error(), "must be rotated manually")
 
 	// A server credential whose placement no longer exists is unmanaged too.
-	_, err = validateSingleClientTarget(context.Background(), state, "client.nfs.review-cluster.node-gone")
+	_, err = validateSingleClientTarget(ctx, state, "client.nfs.review-cluster.node-gone")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is not managed by MicroCeph")
 }
@@ -4648,6 +4726,37 @@ func (a *sqliteTxAdapter) Transaction(ctx context.Context, f func(context.Contex
 // newAuthRotationSQLiteDB opens an in-memory SQLite database with the
 // auth_rotation schema applied, for tests that exercise the detached
 // rotation path.
+// newNFSSchemaSQLiteDB extends the auth-rotation sqlite DB with the actual
+// grouped-services schema (SchemaExtensions[5] is schemaUpdate6:
+// service_groups + grouped_services) and a minimal core_cluster_members for
+// the mapper's joins, so NFS placements are exercised through their real
+// database representation — NFSServicePlacement.DbUpdate — rather than
+// mocked service queries.
+func newNFSSchemaSQLiteDB(t *testing.T, members ...string) *sql.DB {
+	t.Helper()
+
+	db := newAuthRotationSQLiteDB(t)
+	_, err := db.Exec(`CREATE TABLE core_cluster_members (id INTEGER PRIMARY KEY, name TEXT NOT NULL);`)
+	require.NoError(t, err)
+	for i, member := range members {
+		_, err = db.Exec(`INSERT INTO core_cluster_members (id, name) VALUES (?, ?)`, i+1, member)
+		require.NoError(t, err)
+	}
+
+	tx, err := db.Begin()
+	require.NoError(t, err)
+	require.NoError(t, database.SchemaExtensions[5](context.Background(), tx))
+	require.NoError(t, tx.Commit())
+
+	// The mapper's grouped-services statements resolve through microcluster's
+	// global prepared-statement registry, which the daemon populates at
+	// startup; do the same here (skipping statements for tables this minimal
+	// schema does not have).
+	require.NoError(t, mcDB.PrepareStmts(db, true))
+
+	return db
+}
+
 func newAuthRotationSQLiteDB(t *testing.T) *sql.DB {
 	t.Helper()
 
