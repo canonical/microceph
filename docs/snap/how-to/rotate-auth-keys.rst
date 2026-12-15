@@ -115,7 +115,7 @@ What to repair depends on how far the rotation got:
   and from then on any member still holding the old keyring loses access on
   *its* next restart — its fresh authentication with the retired key is
   rejected. Repair the cause of the staging failure and re-run the rotation
-  promptly: it restages the key on every consumer, commits, and reloads
+  promptly: it re-stages the key on every consumer, commits, and reloads
   them all, restoring access for any member that lost it.
 - **A member received the key but its service did not reload** (the blocker
   says a member "did not activate", or that activation failed): the
