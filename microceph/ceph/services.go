@@ -3,26 +3,25 @@ package ceph
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/canonical/lxd/shared/api"
-
-	"github.com/canonical/microceph/microceph/constants"
-	"github.com/canonical/microceph/microceph/interfaces"
-
 	"github.com/Rican7/retry"
 	"github.com/Rican7/retry/backoff"
 	"github.com/Rican7/retry/strategy"
-	"github.com/canonical/microceph/microceph/logger"
+	"github.com/canonical/lxd/shared/api"
+	"github.com/tidwall/gjson"
 
 	"github.com/canonical/microceph/microceph/api/types"
 	"github.com/canonical/microceph/microceph/common"
+	"github.com/canonical/microceph/microceph/constants"
 	"github.com/canonical/microceph/microceph/database"
-	"github.com/tidwall/gjson"
+	"github.com/canonical/microceph/microceph/interfaces"
+	"github.com/canonical/microceph/microceph/logger"
 )
 
 // restartServiceInitialDelay and restartServiceBackoffStep are typed so that a
@@ -133,9 +132,12 @@ func getUpRgws() (common.Set, error) {
 		}
 	}
 
-	err := snapCheckActive("rgw")
+	err := checkRGWActiveFunc()
+	if errors.Is(err, errRGWInactive) {
+		return common.Set{}, nil
+	}
 	if err != nil {
-		return common.Set{}, nil // return empty but without errot
+		return nil, fmt.Errorf("failed to check RGW service status: %w", err)
 	}
 
 	// static name set if RGW daemon is active.

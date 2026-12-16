@@ -73,6 +73,36 @@ func addServiceRestartExpectations(r *mocks.Runner, services []string) {
 	}
 }
 
+// TestGetUpRgws distinguishes a stopped service from a failed status query.
+func TestGetUpRgws(t *testing.T) {
+	t.Setenv("SNAP_DATA", filepath.Join(t.TempDir(), "current"))
+	original := common.ProcessExec
+	t.Cleanup(func() { common.ProcessExec = original })
+	failure := errors.New("snapctl unavailable")
+
+	for _, tc := range []struct {
+		name    string
+		output  string
+		err     error
+		want    common.Set
+		wantErr error
+	}{
+		{"running", "microceph.rgw enabled active -", nil, common.Set{"microceph.rgw": struct{}{}}, nil},
+		{"stopped", "microceph.rgw enabled inactive -", nil, common.Set{}, nil},
+		{"query failed", "", failure, nil, failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mocks.NewRunner(t)
+			common.ProcessExec = r
+			r.On("RunCommand", "snapctl", "services", "microceph.rgw").Return(tc.output, tc.err).Once()
+
+			workers, err := getUpRgws()
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.want, workers)
+		})
+	}
+}
+
 func (s *servicesSuite) TestRestartInvalidService() {
 	services := types.Services{}
 	err := RestartCephService(services, "InvalidService", "foohost")
