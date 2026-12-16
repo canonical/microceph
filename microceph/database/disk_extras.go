@@ -166,6 +166,7 @@ func (o OSDQueryImpl) HaveOSD(ctx context.Context, s mcTypes.State, osd int64) (
 		if err != nil {
 			return fmt.Errorf("Failed to get \"haveOsd\" prepared statement: %w", err)
 		}
+		defer sqlStmt.Close()
 
 		err = sqlStmt.QueryRow(osd).Scan(&present)
 		if err != nil {
@@ -188,6 +189,7 @@ func (o OSDQueryImpl) Path(ctx context.Context, s mcTypes.State, osd int64) (str
 		if err != nil {
 			return fmt.Errorf("Failed to get \"osdPath\" prepared statement: %w", err)
 		}
+		defer sqlStmt.Close()
 
 		err = sqlStmt.QueryRow(osd).Scan(&path)
 		if err != nil {
@@ -246,6 +248,7 @@ func (o OSDQueryImpl) UpdatePath(ctx context.Context, s mcTypes.State, osd int64
 		if err != nil {
 			return fmt.Errorf("failed to get \"updatePath\" prepared statement: %w", err)
 		}
+		defer sqlStmt.Close()
 
 		_, err = sqlStmt.Exec(path, osd)
 		if err != nil {

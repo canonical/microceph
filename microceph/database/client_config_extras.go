@@ -265,6 +265,7 @@ func createOrUpdateClientConfigItem(_ context.Context, tx *sql.Tx, object Client
 	if err != nil {
 		return fmt.Errorf("failed to prepare statement for %v: %w", object, err)
 	}
+	defer stmt.Close()
 
 	// Execute the statement.
 	_, err = stmt.Exec(args...)
