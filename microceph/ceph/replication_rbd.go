@@ -601,7 +601,7 @@ func handleSiteOp(rh *RbdReplicationHandler) error {
 		if rh.Request.RequestType == types.DemoteReplicationRequest {
 			err := handlePoolDemotion(pool.Name)
 			if err != nil {
-				return nil
+				return err
 			}
 			// continue to next pool
 			continue

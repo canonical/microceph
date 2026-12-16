@@ -2,6 +2,7 @@ package ceph
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -179,6 +180,29 @@ func expectPoolEnable(r *mocks.Runner, mode types.RbdResourceType) {
 		"rbd", "mirror", "pool", "peer", "bootstrap", "create", "--site-name", "magical", "pool"}...).Return("bootstraptoken", nil).Once()
 	r.On("RunCommand", []interface{}{
 		"rbd", "mirror", "pool", "peer", "bootstrap", "import", "--site-name", "simple", "--direction", "rx-tx", "pool", token, "--cluster", "simple", "--id", "magical"}...).Return("", nil).Once()
+}
+
+// TestDemoteHandlerPoolFailure verifies a failed pool demotion fails the site operation.
+func (s *RbdReplicationSuite) TestDemoteHandlerPoolFailure() {
+	r := mocks.NewRunner(s.T())
+	common.ProcessExec = r
+	failure := errors.New("mirror unavailable")
+	r.On("RunCommand", "ceph", "osd", "pool", "ls", "detail", "--format", "json").
+		Return(`[{"pool_name":"pool","application_metadata":{"rbd":{}}}]`, nil).Once()
+	r.On("RunCommand", "rbd", "mirror", "pool", "status", "pool", "--format", "json").
+		Return(`{"summary":{"health":"OK"}}`, nil).Once()
+	r.On("RunCommand", "rbd", "mirror", "pool", "info", "pool", "--format", "json").
+		Return(`{"mode":"pool","peers":[{"site_name":"simple"}]}`, nil).Once()
+	r.On("RunCommand", "rbd", "mirror", "pool", "demote", "pool").Return("", failure).Once()
+
+	rh := &RbdReplicationHandler{Request: types.RbdReplicationRequest{
+		RequestType: types.DemoteReplicationRequest,
+		RemoteName:  "simple",
+		IsForceOp:   true,
+	}}
+	err := rh.DemoteHandler(context.Background())
+	assert.ErrorIs(s.T(), err, failure)
+	assert.ErrorContains(s.T(), err, "demote pool")
 }
 
 // TestDisableHandlerNoRemoteRecords checks that a disable on a site whose remote table
