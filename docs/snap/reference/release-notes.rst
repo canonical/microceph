@@ -1,9 +1,30 @@
+.. meta::
+   :description: MicroCeph release notes with new features, changes for operators, upgrade guidance and known issues.
+
 .. _release-notes:
 
 Release notes
 =============
 
-The following provides details on major MicroCeph releases, beginning with the MicroCeph squid release.
+Unreleased
+----------
+
+Replication and gateway errors
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+These changes require no data or configuration migration. If you automate
+replication, check the exit status of each command before continuing.
+
+* ``microceph replication demote`` now reports a failure if it cannot demote
+  an RBD pool or start image resynchronisation. Check the state of each pool
+  before retrying. Earlier pools may already have been demoted.
+* ``microceph replication list rbd`` and ``microceph replication list cephfs``
+  now return an error if they cannot decode the response for table output.
+  The ``--json`` option still prints the raw response.
+* Before restarting the Ceph Object Gateway (RGW), MicroCeph now aborts the
+  restart if it cannot determine the service state. An inactive gateway can
+  still be restarted. After the restart, MicroCeph retries failed status
+  checks and reports an error if the retries run out.
 
 MicroCeph Tentacle
 ------------------
