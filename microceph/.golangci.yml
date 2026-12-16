@@ -1,7 +1,20 @@
 version: "2"
 
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
 linters:
   default: standard
+  enable:
+    - asasalint
+    - bodyclose
+    - durationcheck
+    - makezero
+    - nilerr
+    - nilnesserr
+    - rowserrcheck
+    - sqlclosecheck
   settings:
     staticcheck:
       # Preserve the checks enabled by golangci-lint v1. Style and
