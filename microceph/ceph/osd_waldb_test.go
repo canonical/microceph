@@ -407,6 +407,30 @@ func TestAddDisksWithDSLRequestDryRunIgnoresConfiguredDiskOnOtherHost(t *testing
 	assert.Equal(t, "/dev/disk/by-path/virtio-pci-0000:03:00.0", resp.DryRunPlan[0].WAL.ParentPath)
 }
 
+// TestInvalidDiskSelector verifies selector failures stay in the dry-run response.
+func TestInvalidDiskSelector(t *testing.T) {
+	storage := &api.ResourcesStorage{Disks: []api.ResourcesStorageDisk{
+		makeTestDisk("osd1", "virtio-pci-0000:01:00.0", 10),
+	}}
+	mgr, _ := newDryRunManager(t, storage)
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"eq(@size,", "invalid DSL expression"},
+		{"eq(@unknown, 1)", "DSL validation error"},
+		{"not()", "DSL evaluation error"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			result, err := mgr.MatchDisksWithDSL(context.Background(), tc.input, true)
+			require.NoError(t, err)
+			require.Contains(t, result.ValidationError, tc.want)
+			require.Empty(t, result.MatchedDisks)
+			require.Empty(t, result.DryRunDevices)
+		})
+	}
+}
+
 func TestDSLMatchingSkipsDisksConfiguredOnLocalMember(t *testing.T) {
 	hostname, err := os.Hostname()
 	require.NoError(t, err)
