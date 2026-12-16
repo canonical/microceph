@@ -62,7 +62,7 @@ func printCephfsReplicationList(response string) error {
 	var resp types.CephFsReplicationResponseList
 	err := json.Unmarshal([]byte(response), &resp)
 	if err != nil {
-		return nil
+		return fmt.Errorf("failed to decode CephFS replication list: %w", err)
 	}
 
 	// start table object
