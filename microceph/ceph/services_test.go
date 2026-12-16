@@ -10,17 +10,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/canonical/microceph/microceph/common"
-	"github.com/canonical/microceph/microceph/interfaces"
-
 	"github.com/Rican7/retry/strategy"
 	"github.com/canonical/lxd/shared/api"
-	"github.com/canonical/microceph/microceph/api/types"
-	"github.com/canonical/microceph/microceph/tests"
-
-	"github.com/canonical/microceph/microceph/mocks"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+
+	"github.com/canonical/microceph/microceph/api/types"
+	"github.com/canonical/microceph/microceph/common"
+	"github.com/canonical/microceph/microceph/interfaces"
+	"github.com/canonical/microceph/microceph/mocks"
+	"github.com/canonical/microceph/microceph/tests"
 )
 
 type servicesSuite struct {
@@ -101,6 +101,71 @@ func TestGetUpRgws(t *testing.T) {
 			assert.Equal(t, tc.want, workers)
 		})
 	}
+}
+
+// TestRestartRGWStatusChecks verifies when a failed probe prevents a restart
+// and when MicroCeph retries the probe without restarting the gateway again.
+func TestRestartRGWStatusChecks(t *testing.T) {
+	t.Setenv("SNAP_DATA", filepath.Join(t.TempDir(), "current"))
+	originalRunner := common.ProcessExec
+	originalStrategies := restartServiceRetryStrategies
+	t.Cleanup(func() {
+		common.ProcessExec = originalRunner
+		restartServiceRetryStrategies = originalStrategies
+	})
+	restartServiceRetryStrategies = []strategy.Strategy{strategy.Limit(3)}
+	services := types.Services{{Service: "rgw", Location: "node1"}}
+	failure := errors.New("snapctl unavailable")
+	const active = "microceph.rgw enabled active -"
+	status := func(r *mocks.Runner) *mock.Call {
+		return r.On("RunCommand", "snapctl", "services", "microceph.rgw")
+	}
+
+	t.Run("failed initial query prevents restart", func(t *testing.T) {
+		r := mocks.NewRunner(t)
+		common.ProcessExec = r
+		status(r).Return("", failure).Once()
+
+		err := RestartCephService(services, "rgw", "node1")
+		assert.ErrorIs(t, err, failure)
+	})
+
+	t.Run("unknown initial state prevents restart", func(t *testing.T) {
+		r := mocks.NewRunner(t)
+		common.ProcessExec = r
+		status(r).Return("microceph.rgw enabled unknown -", nil).Once()
+
+		err := RestartCephService(services, "rgw", "node1")
+		assert.ErrorContains(t, err, "cannot determine the RGW service state")
+	})
+
+	t.Run("wait for the active gateway after a transient failure", func(t *testing.T) {
+		r := mocks.NewRunner(t)
+		common.ProcessExec = r
+		mock.InOrder(
+			status(r).Return(active, nil).Once(),
+			r.On("RunCommand", "snapctl", "restart", "microceph.rgw").Return("", nil).Once(),
+			status(r).Return("", failure).Once(),
+			status(r).Return("microceph.rgw enabled inactive -", nil).Once(),
+			status(r).Return(active, nil).Once(),
+		)
+
+		err := RestartCephService(services, "rgw", "node1")
+		assert.NoError(t, err)
+	})
+
+	t.Run("persistent failure exhausts retries", func(t *testing.T) {
+		r := mocks.NewRunner(t)
+		common.ProcessExec = r
+		mock.InOrder(
+			status(r).Return(active, nil).Once(),
+			r.On("RunCommand", "snapctl", "restart", "microceph.rgw").Return("", nil).Once(),
+			status(r).Return("", failure).Times(3),
+		)
+
+		err := RestartCephService(services, "rgw", "node1")
+		assert.ErrorIs(t, err, failure)
+	})
 }
 
 func (s *servicesSuite) TestRestartInvalidService() {
