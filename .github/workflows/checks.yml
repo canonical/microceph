@@ -8,6 +8,32 @@ jobs:
   preflight:
     uses: ./.github/workflows/dqlite-preflight.yml
 
+  # Run the host checks once per PR and again on the merged main branch.
+  go-static:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: preflight
+    uses: ./.github/workflows/go-static.yml
+
+  go-race:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: preflight
+    uses: ./.github/workflows/go-race.yml
+
+  go-negative:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: preflight
+    uses: ./.github/workflows/go-negative.yml
+
+  go-http:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: preflight
+    uses: ./.github/workflows/go-http.yml
+
+  go-fuzz:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: preflight
+    uses: ./.github/workflows/go-fuzz.yml
+
   static-checks:
     name: Run static checks
     runs-on: ubuntu-24.04
@@ -18,19 +44,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install dependencies
-        run: |
-          sudo add-apt-repository ppa:dqlite/dev -y --no-update
-          sudo apt-get update
-          sudo apt-get install -y libdqlite1.18-dev
-
-      - name: Install Go (1.27)
-        uses: actions/setup-go@v5
-        with:
-          go-version: 1.27.x
-
-      - name: Install tox
-        run: pipx install tox
+      - uses: ./.github/actions/setup-go-checks
 
       - name: Run static checks
         run: tox -e robot -- --test-suite static-checks
@@ -56,19 +70,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install dependencies
-        run: |
-          sudo add-apt-repository ppa:dqlite/dev -y --no-update
-          sudo apt-get update
-          sudo apt-get install -y libdqlite1.18-dev
-
-      - name: Install Go (1.27)
-        uses: actions/setup-go@v5
-        with:
-          go-version: 1.27.x
-
-      - name: Install tox
-        run: pipx install tox
+      - uses: ./.github/actions/setup-go-checks
 
       - name: Run unit tests
         run: tox -e robot -- --test-suite unit-tests

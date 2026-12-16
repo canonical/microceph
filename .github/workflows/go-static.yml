@@ -1,0 +1,18 @@
+name: Enhanced static analysis
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-go-checks
+      - name: Enhanced static analysis
+        run: tox -e go-static
