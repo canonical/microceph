@@ -77,6 +77,27 @@ func executeRoot(args ...string) (string, error) {
 	return out.String(), err
 }
 
+// TestNegativeCLI exercises invalid flag combinations through the command tree.
+func TestNegativeCLI(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"missing replica count", []string{"pool", "set-rf", "images", "volumes"}, `"size" not set`},
+		{"non-numeric replica count", []string{"pool", "set-rf", "--size=many", "images"}, `invalid argument "many"`},
+		{"enter with conflicting checks", []string{"cluster", "maintenance", "enter", "node1", "--check-only", "--ignore-check"}, "check-only ignore-check"},
+		{"exit with conflicting checks", []string{"cluster", "maintenance", "exit", "node1", "--ignore-check", "--check-only"}, "check-only ignore-check"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--state-dir", t.TempDir()}, tc.args...)
+			_, err := executeRoot(args...)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
 // TestCommandsRejectAWrongArgumentCount checks that a wrong argument count fails the Args validator
 // of each command in the real tree, and a correct one passes it.
 func TestCommandsRejectAWrongArgumentCount(t *testing.T) {

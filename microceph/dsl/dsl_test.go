@@ -8,6 +8,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// FuzzDiskMatch checks that a disk selector consumes the entire input and
+// that evaluation errors never select a device.
+func FuzzDiskMatch(f *testing.F) {
+	for _, input := range []string{
+		"and(eq(@type, 'nvme'), ge(@size, 100GiB))",
+		"eq(@host, 'node2')",
+		"re('^/dev/nvme', @devnode)",
+		"not()",
+		"eq(@size,",
+		"",
+	} {
+		f.Add(input)
+	}
+
+	disk := api.ResourcesStorageDisk{ID: "nvme0n1", Type: "nvme", Size: 100 * GiB}
+	f.Fuzz(func(t *testing.T, input string) {
+		expr, err := Parse(input)
+		if err != nil {
+			return
+		}
+
+		_, err = Parse(input + ")")
+		if err == nil {
+			t.Fatalf("parser accepted an unmatched closing parenthesis after %q", input)
+		}
+
+		err = Validate(expr)
+		if err != nil {
+			return
+		}
+
+		matched, err := MatchDevice(expr, disk, "node1")
+		if err != nil && matched {
+			t.Fatalf("disk matched despite evaluation error: %v", err)
+		}
+	})
+}
+
 func TestParse(t *testing.T) {
 	tests := []struct {
 		name    string
