@@ -104,6 +104,10 @@ func TestResolveDefaultCipherSupportProbeFailure(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Empty(t, cipher)
 
+	cipher, err = ResolveDefaultCipher("aes")
+	assert.NoError(t, err)
+	assert.Empty(t, cipher, "a failed probe must leave the legacy AES default untouched")
+
 	cipher, err = ResolveDefaultCipher("aes256k")
 	assert.NoError(t, err)
 	assert.Equal(t, CipherAES256, cipher, "an explicit request is passed through")

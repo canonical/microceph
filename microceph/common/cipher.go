@@ -69,27 +69,16 @@ func ResolveDefaultCipher(requested string) (string, error) {
 	}
 
 	supported, supportErr := SupportsAES256Func()
-
-	if cipher == "" {
-		if supportErr != nil {
-			logger.Debugf("Unable to determine AES-256 CephX key support, leaving Ceph defaults untouched: %v", supportErr)
-			return "", nil
-		}
-		if supported {
-			return CipherAES256, nil
-		}
+	if supportErr != nil {
+		logger.Debugf("Unable to determine AES-256 CephX key support, leaving Ceph defaults untouched: %v", supportErr)
 		return "", nil
 	}
-
-	if cipher == CipherAES {
-		if supportErr != nil || !supported {
-			// Ceph releases without AES-256 key support also lack the key-type
-			// options used to force AES. They already default to AES, so leave
-			// the defaults untouched.
-			logger.Debugf("AES-256 CephX key support is unavailable, leaving the legacy AES default untouched")
-			return "", nil
-		}
-		return cipher, nil
+	if !supported {
+		// Legacy tools already default to AES and lack the key-type option.
+		return "", nil
+	}
+	if cipher == "" {
+		return CipherAES256, nil
 	}
 
 	return cipher, nil
