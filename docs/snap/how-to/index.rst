@@ -36,6 +36,8 @@ and adjust client settings for optimal performance.
 
    configure-network-keys
    enable-service-instances
+   configure-rgw-ldap
+   configure-rgw-sts
    integrate-keystone
    enable-metrics
    enable-alerts
