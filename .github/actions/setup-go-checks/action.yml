@@ -1,0 +1,21 @@
+name: Set up Go checks
+description: Install the host dependencies for MicroCeph's tox checks
+runs:
+  using: composite
+  steps:
+    - name: Install dqlite
+      shell: bash
+      run: |
+        sudo add-apt-repository ppa:dqlite/dev -y --no-update
+        sudo apt-get update
+        sudo apt-get install -y libdqlite1.18-dev
+
+    - name: Install Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: 1.27.x
+        cache-dependency-path: microceph/go.sum
+
+    - name: Install tox
+      shell: bash
+      run: pipx install tox

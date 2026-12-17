@@ -25,16 +25,26 @@ check-unit:
 check-system:
 	true
 
-.PHONY: check-static
-check-static:
+.PHONY: ensure-golangci-lint
+ensure-golangci-lint:
 ifeq ($(shell command -v golangci-lint 2> /dev/null),)
-	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
+	# A versioned go install ignores go.mod. Build the linter with the module's toolchain.
+	GOTOOLCHAIN="$$(go env GOVERSION)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
 endif
+
+.PHONY: check-static
+check-static: ensure-golangci-lint
 ifeq ($(shell command -v shellcheck 2> /dev/null),)
 	echo "Please install shellcheck"
 	exit 1
 endif
-	golangci-lint run --timeout 5m
+	golangci-lint run --timeout 5m ./...
+
+# Run just the linters explicitly enabled in .golangci.yml. The standard
+# check above runs these alongside the default set.
+.PHONY: check-static-extra
+check-static-extra: ensure-golangci-lint
+	golangci-lint run --timeout 5m --default=none ./...
 
 # Update targets.
 .PHONY: update-gomod

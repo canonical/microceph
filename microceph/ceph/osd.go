@@ -1580,6 +1580,12 @@ func (m *OSDManager) getStorageAndConfiguredDisks(ctx context.Context) (*api.Res
 	return storage, configuredDisks, nil
 }
 
+// Invalid selectors are reported in the response so dry runs can show the
+// validation message separately from storage and database failures.
+func invalidDSLMatch(err error) *DSLMatchResult {
+	return &DSLMatchResult{ValidationError: err.Error()}
+}
+
 func (m *OSDManager) matchOSDDisksWithDSL(ctx context.Context, dslExpr string) (*DSLMatchResult, error) {
 	result := &DSLMatchResult{}
 	if dslExpr == "" {
@@ -1588,8 +1594,7 @@ func (m *OSDManager) matchOSDDisksWithDSL(ctx context.Context, dslExpr string) (
 
 	expr, err := validateDSLExpression(dslExpr)
 	if err != nil {
-		result.ValidationError = err.Error()
-		return result, nil
+		return invalidDSLMatch(err), nil
 	}
 
 	storage, configuredDisks, err := m.getStorageAndConfiguredDisks(ctx)
@@ -1607,8 +1612,7 @@ func (m *OSDManager) matchOSDDisksWithDSL(ctx context.Context, dslExpr string) (
 
 	matchedDisks, err := dsl.MatchDevices(expr, availableDisks, shortHostname())
 	if err != nil {
-		result.ValidationError = fmt.Sprintf("DSL evaluation error: %v", err)
-		return result, nil
+		return invalidDSLMatch(fmt.Errorf("DSL evaluation error: %w", err)), nil
 	}
 	sortDisksByStablePath(matchedDisks)
 	result.MatchedDisks = matchedDisks

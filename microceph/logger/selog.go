@@ -36,8 +36,8 @@ type LogCallback func(msg string)
 var (
 	// Overridable callback that outputs a log string.
 	logCallbackFunc LogCallback = defaultLogOutput
-	defaults = make(map[string]string)
-	selogMtx sync.Mutex
+	defaults                    = make(map[string]string)
+	selogMtx        sync.Mutex
 )
 
 func defaultLogOutput(msg string) {
@@ -131,17 +131,21 @@ func Log(description string, params LogParams) error {
 		msg = description
 	}
 
+	// Read the defaults and callback together, then release the lock before
+	// calling user code, which may register a new callback.
+	selogMtx.Lock()
 	msg = mapDefault(msg, "msg")
 	detail := mapDefault(params.Detail, "detail")
 	appID := mapDefault(params.AppID, "appid")
 	event := mapDefault(params.Event, "event")
+	cb := logCallbackFunc
+	selogMtx.Unlock()
 
 	logStr, err := makeLogStr(description, level, msg, appID, event, detail)
 	if err != nil {
 		return err
 	}
 
-	cb := logCallbackFunc
 	if cb != nil {
 		cb(logStr)
 	}

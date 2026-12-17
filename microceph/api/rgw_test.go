@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,6 +22,8 @@ import (
 	"github.com/canonical/microceph/microceph/interfaces"
 )
 
+// TestRGWInvalidFrontendSurvivesHTTPTransport checks the HTTP status and
+// verifies that invalid frontend errors do not disclose the private key.
 func TestRGWInvalidFrontendSurvivesHTTPTransport(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response := cmdEnableServicePut(nil, r)
@@ -49,9 +52,15 @@ func TestRGWInvalidFrontendSurvivesHTTPTransport(t *testing.T) {
 			require.NoError(t, err)
 			response, err := http.Post(server.URL+"/1.0/services/rgw", "application/json", bytes.NewReader(body))
 			require.NoError(t, err)
+			defer response.Body.Close()
 			assert.Equal(t, http.StatusBadRequest, response.StatusCode)
 
-			// Microcluster reconstructs the error from HTTP status, not error_code.
+			// Check the entire wire response for leaks, then let ParseResponse
+			// consume and close its own copy of the body.
+			data, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), "c2VjcmV0")
+			response.Body = io.NopCloser(bytes.NewReader(data))
 			_, err = mcTypes.ParseResponse(response)
 			require.Error(t, err)
 			assert.True(t, lxdAPI.StatusErrorCheck(err, http.StatusBadRequest))

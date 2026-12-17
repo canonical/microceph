@@ -1,0 +1,27 @@
+name: Disk selector fuzzing
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-go-checks
+      - name: Disk selector fuzzing
+        run: tox -e go-fuzz
+
+      - name: Save failing fuzz inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-disk-match
+          path: microceph/dsl/testdata/fuzz/FuzzDiskMatch/
+          if-no-files-found: ignore
+          retention-days: 5

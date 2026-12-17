@@ -78,7 +78,7 @@ func printReplicationList(response string) error {
 	var resp types.RbdPoolList
 	err := json.Unmarshal([]byte(response), &resp)
 	if err != nil {
-		return nil
+		return fmt.Errorf("failed to decode RBD replication list: %w", err)
 	}
 
 	// start table object

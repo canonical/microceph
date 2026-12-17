@@ -761,7 +761,7 @@ func demotePool(poolName string, remoteName string, localName string) error {
 
 	output, err := common.ProcessExec.RunCommand("rbd", args...)
 	if err != nil {
-		return fmt.Errorf("failed to promote pool(%s): %v", poolName, err)
+		return fmt.Errorf("failed to demote pool %q: %w", poolName, err)
 	}
 
 	logger.Debugf("REPRBD: Demotion Output: %s", output)

@@ -1,0 +1,18 @@
+name: Negative CLI tests
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  negative:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-go-checks
+      - name: Negative CLI tests
+        run: tox -e go-negative
