@@ -1,3 +1,6 @@
+.. meta::
+   :description: How to create, map, format, and mount Ceph RBD block devices in MicroCeph.
+
 .. _mount-block-devices:
 
 Mount MicroCeph backed Block Devices
@@ -9,21 +12,18 @@ This tutorial will guide you with mounting Block devices using MicroCeph.
 The above will be achieved by creating an rbd image on the MicroCeph deployed
 Ceph cluster, mapping it on the client machine, and then mounting it.
 
-.. warning::
-
-   MicroCeph as an isolated snap cannot perform certain elevated operations
-   like mapping the rbd image to the host. Therefore, it is recommended to use
-   the client tools as described in this documentation, even if the client
-   machine is the MicroCeph node itself.
-
 MicroCeph operations
 ---------------------
 
-Check Ceph cluster's status:
+On a MicroCeph node, use ``microceph.ceph`` and ``microceph.rbd`` to run the snap's clients.
+If ``ceph-common`` is also installed, its binaries can take precedence over the
+snap aliases ``ceph`` and ``rbd`` in your command search path.
+
+Check the cluster status.
 
 .. code-block:: none
 
-    $ sudo ceph -s
+    $ sudo microceph.ceph -s
     cluster:
         id:     90457806-a798-47f2-aca1-a8a93739941a
         health: HEALTH_OK
@@ -43,33 +43,50 @@ Create a pool for RBD images:
 
 .. code-block:: none
 
-    $ sudo ceph osd pool create block_pool
+    $ sudo microceph.ceph osd pool create block_pool
     pool 'block_pool' created
 
-    $ sudo ceph osd lspools
+    $ sudo microceph.ceph osd lspools
     1 .mgr
     2 block_pool
 
-    $ sudo rbd pool init block_pool
+    $ sudo microceph.rbd pool init block_pool
 
 Create RBD image:
 
 .. code-block:: none
 
-    $ sudo rbd create bd_foo --size 8192 --image-feature layering -p block_pool
-    $ sudo rbd list -p block_pool
+    $ sudo microceph.rbd create bd_foo --size 8192 --image-feature layering -p block_pool
+    $ sudo microceph.rbd list -p block_pool
     bd_foo
 
 Client operations
 ------------------
 
-Download 'ceph-common' package:
+Map the RBD image either on a MicroCeph node or on a separate client machine,
+then format and mount the block device.
+
+Map the image on a MicroCeph node
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use the snap's RBD client to map the image with the local cluster configuration.
+For older snaps that lack mapping support, follow the separate client instructions below.
+
+.. code-block:: none
+
+    $ sudo microceph.rbd map block_pool/bd_foo
+    /dev/rbd0
+
+Continue with :ref:`format-and-mount-the-device` using the device path printed by the command.
+
+Map the image on a separate client
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On the separate client, install ``ceph-common`` to get the ``ceph`` and ``rbd`` commands.
 
 .. code-block:: none
 
     $ sudo apt install ceph-common
-
-This step is required even if the client machine is a MicroCeph node itself.
 
 Fetch the ``ceph.conf`` and ``ceph.keyring`` file :
 
@@ -97,7 +114,7 @@ For the sake of simplicity, we are using admin keys in this example.
 The files are located at the paths shown above on any MicroCeph node.
 Moving forward, we will assume that these files are located at mentioned path.
 
-Map the RBD image on client:
+Map the RBD image on the client.
 
 .. code-block:: none
 
@@ -107,8 +124,19 @@ Map the RBD image on client:
         -m 192.168.29.152 \
         -k /var/snap/microceph/current/conf/ceph.keyring \
         -c /var/snap/microceph/current/conf/ceph.conf \
-        -p block_pool \
-        /dev/rbd0
+        -p block_pool
+
+Use the device path printed by the command in the following steps.
+The examples use ``/dev/rbd0``.
+
+.. _format-and-mount-the-device:
+
+Format and mount the device
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Create a filesystem on the new image.
+
+.. code-block:: none
 
     $ sudo mkfs.ext4 -m0 /dev/rbd0
     mke2fs 1.46.5 (30-Dec-2021)
@@ -149,11 +177,11 @@ Write a file on the mounted device:
     ...
     -rw-r--r-- 1 root root 10485760 Jun 24 17:02 random.img
 
-Ceph cluster state post IO:
+On the MicroCeph node, check the cluster status after the write.
 
 .. code-block:: none
 
-    $ sudo ceph -s
+    $ sudo microceph.ceph -s
     cluster:
         id:     90457806-a798-47f2-aca1-a8a93739941a
         health: HEALTH_OK
@@ -180,29 +208,29 @@ MicroCeph sets the default RBD features to 63 which corresponds to ``layering + 
 
 If you face issues mapping RBD images on older kernels, you can either disable the unsupported features for the specific image, change the default behaviour for the cluster, or for a specific pool.
 
-To disable unsupported features for a specific image:
+On a MicroCeph node, disable unsupported features for a specific image.
 
 .. code-block:: none
 
-    $ sudo rbd feature disable block_pool/bd_foo object-map fast-diff deep-flatten
+    $ sudo microceph.rbd feature disable block_pool/bd_foo object-map fast-diff deep-flatten
 
 To change the default behaviour for the cluster, update the ``rbd_default_features`` config option with:
 
 .. code-block:: none
 
-    $ sudo ceph config set global rbd_default_features <value>
+    $ sudo microceph.ceph config set global rbd_default_features <value>
 
 For example, to set it to only ``layering`` (value 1), run:
 
 .. code-block:: none
 
-    $ sudo ceph config set global rbd_default_features 1
+    $ sudo microceph.ceph config set global rbd_default_features 1
 
 It's also possible to set the default features on a per-pool basis to tailor the level of compatibility needed:
 
 .. code-block:: none
 
-    $ sudo rbd config pool set <pool_name> rbd_default_features <value>
+    $ sudo microceph.rbd config pool set <pool_name> rbd_default_features <value>
 
 Refer to the `upstream documentation on RBD image features`_ for more details on RBD features and their bitmask values.
 

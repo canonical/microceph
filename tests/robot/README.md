@@ -131,6 +131,7 @@ multi-node-tests                             upgrade-squid-tests
 multi-node-tests-with-custom-microceph-ip    vaultlocker-test
 nfs-multinode-test                           wal-db-tests
 nfs-test                                    wiping-test
+rbd-mapping-test
 ```
 
 ## Harness conventions

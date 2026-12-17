@@ -195,6 +195,7 @@ apps:
       - network-bind
       - microceph-support
       - dm-crypt
+      - hardware-observe
   rados:
     command: commands/rados
     plugs:
