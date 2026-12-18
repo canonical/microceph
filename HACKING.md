@@ -135,19 +135,21 @@ make check-static
 
 MicroCeph uses [lxd-generate](https://pkg.go.dev/github.com/canonical/lxd/lxd/db/generate) to auto-generate database mapper code (SQL statements and Go CRUD functions) from struct definitions. When adding a new database entity or modifying `//go:generate` directives, you need to regenerate the corresponding `.mapper.go` file.
 
-### Installing lxd-generate
+### Installing the tools
 
-Install the generator matching the version of `github.com/canonical/lxd` in `go.mod`:
+Code generation needs `lxd-generate` and `goimports`. Install the generator matching the version of `github.com/canonical/lxd` in `go.mod`, so the generated code calls helpers that exist in the linked LXD packages:
 
 ```bash
-# Check the pinned version
-grep 'canonical/lxd ' go.mod
+cd microceph
 
-# Install it (replace the version hash as needed)
-go install github.com/canonical/lxd/lxd/db/generate@v0.0.0-20241106165613-4aab50ec18c3
+# Install lxd-generate at the version pinned in go.mod
+go install github.com/canonical/lxd/lxd/db/generate@$(go list -m -f '{{.Version}}' github.com/canonical/lxd)
 
-# The binary installs as "generate" — create a symlink with the expected name
+# The binary installs as "generate", create a symlink with the expected name
 ln -s ~/go/bin/generate ~/go/bin/lxd-generate
+
+# goimports adds the imports that lxd-generate leaves out
+go install golang.org/x/tools/cmd/goimports@latest
 
 # Ensure ~/go/bin is in your PATH
 export PATH="$HOME/go/bin:$PATH"
@@ -160,9 +162,26 @@ Target the specific file:
 ```bash
 cd microceph
 go generate ./database/host_tag.go
+goimports -w ./database/
 ```
 
-This reads the `//go:generate mapper` directives in the source file and produces the corresponding `.mapper.go` file with SQL statements and Go functions.
+This reads the `//go:generate mapper` directives in the source file and produces the corresponding `.mapper.go` file with SQL statements and Go functions. lxd-generate does not write every import the file needs, so run `goimports` before building.
+
+`make update-schema` runs the same steps for every file in `database/`. Keep only the mapper you meant to change: the committed `grouped_service.mapper.go` and `service_group.mapper.go` carry manual fixes to the generator output (for example, `grouped_services` has no `group_id` column), and a full run overwrites them.
+
+Entities that join `core_cluster_members` need the `coreClusterMemberID` statement, which microcluster v3 keeps in an internal package. `database/core_cluster_members.go` mirrors it for lxd-generate and is excluded from the build.
+
+### Regenerating mocks
+
+The `//go:generate mockery` directives in `database/` are not part of `make update-schema`. To regenerate one of those mocks, use mockery v2, since v3 no longer accepts `--name`. Build it with a Go toolchain at least as new as the `go` version in `go.mod`, or it cannot load the package:
+
+```bash
+cd microceph
+GOTOOLCHAIN=go$(go list -m -f '{{.GoVersion}}') go install github.com/vektra/mockery/v2@latest
+go generate -run mockery ./database/disk_extras.go
+```
+
+mockery writes to `database/mocks/` by default, while the mocks used by the tests live in `microceph/mocks/`. Move the file there and review the diff, as some committed mocks were adjusted by hand.
 
 ## RGW placement (in development)
 
