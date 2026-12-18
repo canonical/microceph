@@ -1,5 +1,5 @@
 .. meta::
-   :description: How to configure Prometheus to collect metrics for your MicroCeph cluster.
+   :description: How to configure Prometheus to collect metrics, including Ceph daemon performance counters, for your MicroCeph cluster.
 
 .. _enable-metrics:
 
@@ -39,6 +39,27 @@ By default, it will accept HTTP requests on port 9283 on all IPv4 and IPv6 addre
    ceph config set mgr mgr/prometheus/port <port>
 
 For details on how metrics endpoint can be further configured visit :external+upstream-ceph:doc:`Ceph Prometheus module <mgr/prometheus>`.
+
+Exporting Ceph daemon performance counters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Since the Reef release, the Prometheus module only exports cluster-level metrics by default. The performance counters of the individual Ceph daemons, such as the ``ceph_mds_*`` metrics of a CephFS metadata server, are left to the ``ceph-exporter`` daemon, which MicroCeph does not deploy. Without further configuration, only metadata series such as ``ceph_mds_metadata`` are reported for those daemons.
+
+To have the Prometheus module export the daemon performance counters as well, set its ``exclude_perf_counters`` option to ``false``:
+
+.. code-block:: none
+
+   ceph config set mgr mgr/prometheus/exclude_perf_counters false
+
+The option is read on every collection, so the counters appear on the next scrape of the metrics endpoint. To confirm, query the endpoint of the active ceph-mgr instance:
+
+.. code-block:: none
+
+   curl -s http://<addr>:9283/metrics | grep ceph_mds_
+
+.. note::
+
+   Gathering the performance counters of every daemon in the Manager adds load to the active ceph-mgr instance, which can be noticeable on large clusters.
 
 Configuring Prometheus to scrape MicroCeph
 ------------------------------------------
