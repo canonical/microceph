@@ -9,6 +9,7 @@ import (
 
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/microceph/microceph/api/types"
+	"github.com/canonical/microceph/microceph/constants"
 	"github.com/canonical/microceph/microceph/tests"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
@@ -218,6 +219,7 @@ func TestFilterAvailableDisksExcludesReadOnly(t *testing.T) {
 	available, err := FilterAvailableDisks(storage, types.Disks{}, "node-a", &DiskFilterConfig{
 		IsMountedFunc:    func(string) (bool, error) { return false, nil },
 		IsCephDeviceFunc: func(string) (bool, error) { return false, nil },
+		IsHeldFunc:       func(string) (bool, error) { return false, nil },
 	})
 	require.NoError(t, err)
 	require.Len(t, available, 1)
@@ -248,6 +250,7 @@ func TestFilterAvailableDisksExcludesDisksConfiguredOnLocalMember(t *testing.T) 
 	available, err := FilterAvailableDisks(storage, configured, memberName, &DiskFilterConfig{
 		IsMountedFunc:    func(string) (bool, error) { return false, nil },
 		IsCephDeviceFunc: func(string) (bool, error) { return false, nil },
+		IsHeldFunc:       func(string) (bool, error) { return false, nil },
 	})
 	require.NoError(t, err)
 
@@ -258,4 +261,85 @@ func TestFilterAvailableDisksExcludesDisksConfiguredOnLocalMember(t *testing.T) 
 	// vda backs an OSD on this member. vdb and vdc are recorded under other
 	// members, so a matching by-path name on this host is a different disk.
 	assert.ElementsMatch(t, []string{"vdb", "vdc"}, ids)
+}
+
+func TestIsHeldWithFs(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	blockDir := filepath.Join(constants.GetPathConst().RootFs, "sys", "class", "block")
+
+	// sdb is one path of a multipath LUN, held by its mpath map dm-0.
+	err := fs.MkdirAll(filepath.Join(blockDir, "sdb", "holders", "dm-0"), 0755)
+	require.NoError(t, err)
+	// sdc has a holders directory but nothing claims it.
+	err = fs.MkdirAll(filepath.Join(blockDir, "sdc", "holders"), 0755)
+	require.NoError(t, err)
+
+	held, err := IsHeldWithFs("sdb", fs)
+	require.NoError(t, err)
+	assert.True(t, held, "a disk with a holder should be reported as held")
+
+	held, err = IsHeldWithFs("sdc", fs)
+	require.NoError(t, err)
+	assert.False(t, held, "a disk with an empty holders directory should not be held")
+
+	held, err = IsHeldWithFs("sdd", fs)
+	require.NoError(t, err)
+	assert.False(t, held, "a disk without a holders directory should not be held")
+}
+
+func TestFilterAvailableDisksExcludesHeld(t *testing.T) {
+	storage := &api.ResourcesStorage{
+		Disks: []api.ResourcesStorageDisk{
+			{
+				ID:         "sdb",
+				DeviceID:   "scsi-SHITACHI_OPEN-V_411515",
+				Size:       8 * 1024 * 1024 * 1024,
+				Type:       "scsi",
+				Partitions: []api.ResourcesStorageDiskPartition{},
+			},
+			{
+				ID:         "sdc",
+				DevicePath: "pci-0000:b1:00.0-fc-0x50060e8008a0bf21-lun-1",
+				Size:       8 * 1024 * 1024 * 1024,
+				Type:       "scsi",
+				Partitions: []api.ResourcesStorageDiskPartition{},
+			},
+			{
+				ID:         "sdd",
+				DeviceID:   "scsi-SATA_QEMU_HARDDISK_QM00004",
+				Size:       8 * 1024 * 1024 * 1024,
+				Type:       "scsi",
+				Partitions: []api.ResourcesStorageDiskPartition{},
+			},
+			{
+				ID:         "sde",
+				DeviceID:   "scsi-SATA_QEMU_HARDDISK_QM00005",
+				Size:       8 * 1024 * 1024 * 1024,
+				Type:       "scsi",
+				Partitions: []api.ResourcesStorageDiskPartition{},
+			},
+		},
+	}
+
+	var checked []string
+	available, err := FilterAvailableDisks(storage, types.Disks{}, "node-a", &DiskFilterConfig{
+		IsMountedFunc:    func(string) (bool, error) { return false, nil },
+		IsCephDeviceFunc: func(string) (bool, error) { return false, nil },
+		IsHeldFunc: func(name string) (bool, error) {
+			checked = append(checked, name)
+			switch name {
+			case "sdb", "sdc":
+				// Both paths of the same multipath LUN are held by its mpath map.
+				return true, nil
+			case "sde":
+				return false, os.ErrPermission
+			}
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, available, 1)
+	assert.Equal(t, "sdd", available[0].ID)
+	// The holder check is keyed by kernel name, not by the stable device path.
+	assert.Equal(t, []string{"sdb", "sdc", "sdd", "sde"}, checked)
 }

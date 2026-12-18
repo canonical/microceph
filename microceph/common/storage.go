@@ -414,6 +414,39 @@ type DiskFilterConfig struct {
 	// IsCephDeviceFunc checks if a device is used as a Ceph WAL/DB device.
 	// If nil, defaults to IsCephDevice.
 	IsCephDeviceFunc func(string) (bool, error)
+
+	// IsHeldFunc checks if a disk, given by its kernel name, is held by
+	// another block device. If nil, defaults to IsHeld.
+	IsHeldFunc func(string) (bool, error)
+}
+
+// IsHeld checks if the disk with the given kernel name (e.g. "sdb") is held by
+// another block device.
+func IsHeld(name string) (bool, error) {
+	return IsHeldWithFs(name, afero.NewOsFs())
+}
+
+// IsHeldWithFs checks if the disk with the given kernel name is held by another
+// block device using the provided filesystem.
+//
+// The kernel lists in /sys/class/block/<name>/holders every device that has
+// claimed the disk exclusively, such as a device-mapper multipath map, an LVM
+// logical volume or an md array. A held disk cannot be opened exclusively, so
+// creating an OSD on it fails with "Device or resource busy". Each path of a
+// multipath LUN is held this way by its mpath map.
+func IsHeldWithFs(name string, fs afero.Fs) (bool, error) {
+	holdersDir := filepath.Join(constants.GetPathConst().RootFs, "sys", "class", "block", name, "holders")
+	holders, err := afero.ReadDir(fs, holdersDir)
+	if err != nil {
+		// Kernels expose holders for every block device; a missing directory
+		// means nothing claims the disk.
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	return len(holders) > 0, nil
 }
 
 // FilterAvailableDisks filters storage disks to find those available for OSD creation.
@@ -425,16 +458,21 @@ type DiskFilterConfig struct {
 // - Are already configured as OSDs
 // - Are currently mounted
 // - Are used as Ceph WAL/DB devices
+// - Are held by another block device (e.g. multipath, LVM or md members)
 func FilterAvailableDisks(storage *api.ResourcesStorage, configuredDisks types.Disks, memberName string, cfg *DiskFilterConfig) ([]api.ResourcesStorageDisk, error) {
 	// Set defaults for nil functions
 	isMounted := IsMounted
 	isCephDevice := IsCephDevice
+	isHeld := IsHeld
 	if cfg != nil {
 		if cfg.IsMountedFunc != nil {
 			isMounted = cfg.IsMountedFunc
 		}
 		if cfg.IsCephDeviceFunc != nil {
 			isCephDevice = cfg.IsCephDeviceFunc
+		}
+		if cfg.IsHeldFunc != nil {
+			isHeld = cfg.IsHeldFunc
 		}
 	}
 
@@ -500,6 +538,17 @@ func FilterAvailableDisks(storage *api.ResourcesStorage, configuredDisks types.D
 		}
 		if isCephDev {
 			logger.Infof("FilterAvailableDisks: ignoring device %s, it is a Ceph device", disk.ID)
+			continue
+		}
+
+		// Check if held by another block device, e.g. a path of a multipath LUN.
+		held, err := isHeld(disk.ID)
+		if err != nil {
+			logger.Errorf("FilterAvailableDisks: error checking if device %s is held: %v", disk.ID, err)
+			continue
+		}
+		if held {
+			logger.Infof("FilterAvailableDisks: ignoring device %s, it is held by another block device", disk.ID)
 			continue
 		}
 
