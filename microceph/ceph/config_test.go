@@ -68,6 +68,52 @@ func (s *configSuite) TestSetConfig() {
 	assert.NoError(s.T(), err)
 }
 
+func (s *configSuite) TestSetBindPortRangeConfig() {
+	for _, t := range []types.Config{
+		{Key: "ms_bind_port_min", Value: "6900"},
+		{Key: "ms_bind_port_max", Value: "7568"},
+	} {
+		r := mocks.NewRunner(s.T())
+		addConfigSetExpectations(r, t.Key, t.Value)
+		common.ProcessExec = r
+
+		err := SetConfigItem(t)
+		assert.NoError(s.T(), err)
+	}
+}
+
+func (s *configSuite) TestResetBindPortRangeConfig() {
+	for _, key := range []string{"ms_bind_port_min", "ms_bind_port_max"} {
+		r := mocks.NewRunner(s.T())
+		addConfigOpExpectations(r, "rm", "global", key, "")
+		common.ProcessExec = r
+
+		err := RemoveConfigItem(types.Config{Key: key})
+		assert.NoError(s.T(), err)
+	}
+}
+
+func (s *configSuite) TestBindPortRangeConfigRestartsOsds() {
+	table := GetConstConfigTable()
+	for _, key := range []string{"ms_bind_port_min", "ms_bind_port_max"} {
+		// Daemons bind their port only at start, so the OSDs must be
+		// restarted for a new range to take effect.
+		assert.Equal(s.T(), []string{"osd"}, table[key].Daemons, key)
+	}
+}
+
+// TestConfigTableDaemonsHaveRestartHandlers guards the restart that follows
+// a config set or reset: a daemon without a restart handler would fail that
+// request after the value was already stored in Ceph.
+func (s *configSuite) TestConfigTableDaemonsHaveRestartHandlers() {
+	for key, def := range GetConstConfigTable() {
+		for _, daemon := range def.Daemons {
+			_, ok := serviceWorkerTable[daemon]
+			assert.True(s.T(), ok, "config key %s restarts %s, which has no restart handler", key, daemon)
+		}
+	}
+}
+
 func (s *configSuite) TestSetROConfig() {
 	t := types.Config{Key: "public_network", Value: "0.0.0.0/16"}
 
