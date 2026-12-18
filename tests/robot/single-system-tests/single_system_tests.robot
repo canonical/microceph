@@ -255,6 +255,13 @@ Test Mgr Remote Module Call
     Run In VM And Check    sudo microceph.ceph mgr module enable selftest    30
     Run In VM And Check    sudo microceph.ceph mgr self-test eval "mgr.remote('selftest', 'python_version')" | grep -F "(0,"    30
 
+Test Dashboard SAML2 Libraries
+    [Documentation]    Verifies the SAML2 libraries needed for dashboard SSO can be imported
+    ...    by ceph-mgr (issue #397).
+    [Tags]    mgr    snap-packaging
+    Run In VM And Check    sudo microceph.ceph mgr module enable selftest    30
+    Run In VM And Check    sudo microceph.ceph mgr self-test eval "__import__('xmlsec') and __import__('onelogin.saml2.auth')" | grep -F "onelogin"    30
+
 Add OSD With Failure
     [Documentation]    Verifies adding an encrypted OSD fails without dm-crypt,
     ...    and batch disk add fails with wal/db device flags.
