@@ -400,6 +400,23 @@ func backwardCompatMonitors(ctx context.Context, s interfaces.StateInterface) ([
 	return monitorAddresses, nil
 }
 
+// publicNetworkIPError reports that this host has no address inside the
+// cluster's public network, so ceph.conf cannot be rendered for it. It is a
+// distinct type so the join path can tell this failure apart and explain how
+// to recover from it.
+type publicNetworkIPError struct {
+	network string
+	err     error
+}
+
+func (e *publicNetworkIPError) Error() string {
+	return fmt.Sprintf("failed to locate IP on public network %s: %v", e.network, e.err)
+}
+
+func (e *publicNetworkIPError) Unwrap() error {
+	return e.err
+}
+
 // UpdateConfig updates the ceph.conf file with the current configuration.
 func UpdateConfig(ctx context.Context, s interfaces.StateInterface) error {
 	pathConsts := constants.GetPathConst()
@@ -455,7 +472,7 @@ func UpdateConfig(ctx context.Context, s interfaces.StateInterface) error {
 	// Check if host has IP address on the configured public network.
 	_, err = common.Network.FindIpOnSubnet(config["public_network"])
 	if err != nil {
-		return fmt.Errorf("failed to locate IP on public network %s: %w", config["public_network"], err)
+		return &publicNetworkIPError{network: config["public_network"], err: err}
 	}
 
 	clientConfig, err := GetClientConfigForHost(ctx, s, s.ClusterState().Name())

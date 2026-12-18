@@ -2,6 +2,7 @@ package ceph
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/canonical/lxd/shared/api"
@@ -114,4 +115,50 @@ func (s *deferredJoinSuite) TestNonDeferredJoinRunsLegacyPath() {
 	jc := common.JoinConfig{DeferCeph: false}
 	_ = Join(context.Background(), s.TestStateInterface, jc)
 	assert.True(s.T(), updateConfigCalled, "expected UpdateConfig to be called in legacy (non-deferred) join")
+}
+
+// TestNonDeferredJoinExplainsMissingPublicNetworkAddress verifies that when the
+// joining host has no address on the cluster public network, Join stops before
+// placing any service and tells the operator how to recover (issue #648).
+func (s *deferredJoinSuite) TestNonDeferredJoinExplainsMissingPublicNetworkAddress() {
+	defer withNoopAZ()()
+
+	lookupErr := errors.New("no local IP belongs to any of the listed subnets [10.15.15.51/32]")
+	orig := updateConfigFunc
+	updateConfigFunc = func(_ context.Context, _ interfaces.StateInterface) error {
+		return &publicNetworkIPError{network: "10.15.15.51/32", err: lookupErr}
+	}
+	defer func() { updateConfigFunc = orig }()
+
+	servicesPlaced := false
+	origSvc := legacyJoinServicesFunc
+	legacyJoinServicesFunc = func(_ context.Context, _ interfaces.StateInterface) error {
+		servicesPlaced = true
+		return nil
+	}
+	defer func() { legacyJoinServicesFunc = origSvc }()
+
+	err := Join(context.Background(), s.TestStateInterface, common.JoinConfig{})
+	assert.ErrorIs(s.T(), err, lookupErr)
+	assert.ErrorContains(s.T(), err, "failed to generate the configuration: failed to locate IP on public network 10.15.15.51/32")
+	assert.ErrorContains(s.T(), err, "only holds a single address")
+	assert.ErrorContains(s.T(), err, "--public-network")
+	assert.False(s.T(), servicesPlaced, "services must not be placed when the configuration cannot be generated")
+}
+
+// TestNonDeferredJoinKeepsOtherConfigErrors verifies that configuration errors
+// unrelated to the public network are returned without the recovery hint.
+func (s *deferredJoinSuite) TestNonDeferredJoinKeepsOtherConfigErrors() {
+	defer withNoopAZ()()
+
+	dbErr := errors.New("db unavailable")
+	orig := updateConfigFunc
+	updateConfigFunc = func(_ context.Context, _ interfaces.StateInterface) error {
+		return dbErr
+	}
+	defer func() { updateConfigFunc = orig }()
+
+	err := Join(context.Background(), s.TestStateInterface, common.JoinConfig{})
+	assert.ErrorIs(s.T(), err, dbErr)
+	assert.EqualError(s.T(), err, "failed to generate the configuration: db unavailable")
 }

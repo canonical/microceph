@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -105,6 +106,10 @@ func Join(ctx context.Context, s interfaces.StateInterface, jc common.JoinConfig
 	// Generate the configuration files from the database.
 	err := updateConfigFunc(ctx, s)
 	if err != nil {
+		var pubNetErr *publicNetworkIPError
+		if errors.As(err, &pubNetErr) {
+			return fmt.Errorf("failed to generate the configuration: %w: %s", err, joinPublicNetworkHint(pubNetErr.network))
+		}
 		return fmt.Errorf("failed to generate the configuration: %w", err)
 	}
 
@@ -115,6 +120,40 @@ func Join(ctx context.Context, s interfaces.StateInterface, jc common.JoinConfig
 	}
 
 	return legacyJoinServicesFunc(ctx, s)
+}
+
+// joinPublicNetworkHint explains how to recover when a joining host has no
+// address on the cluster's public network. The public network is read-only
+// once the cluster is bootstrapped, so the only way out is to bootstrap with a
+// public network that covers every member.
+func joinPublicNetworkHint(publicNet string) string {
+	if isSingleAddressNetwork(publicNet) {
+		// Typical of routed meshes (e.g. OpenFabric) where each host only
+		// carries a /32 or /128 on its loopback interface: detecting the
+		// public network from such an address yields a network that holds the
+		// bootstrap host alone.
+		return fmt.Sprintf("public network %s only holds a single address, so no other host can join; bootstrap the cluster with --public-network set to a CIDR that covers the address of every member", publicNet)
+	}
+
+	return fmt.Sprintf("every member needs an address on public network %s, which is fixed when the cluster is bootstrapped; give this host an address on it, or bootstrap the cluster with --public-network set to a CIDR that covers the address of every member", publicNet)
+}
+
+// isSingleAddressNetwork reports whether every subnet in the comma-delimited
+// CIDR list is a host prefix (/32 for IPv4, /128 for IPv6).
+func isSingleAddressNetwork(subnets string) bool {
+	parsed, err := common.ParseSubnetList(subnets)
+	if err != nil || len(parsed) == 0 {
+		return false
+	}
+
+	for _, subnet := range parsed {
+		ones, bits := subnet.Mask.Size()
+		if ones != bits {
+			return false
+		}
+	}
+
+	return true
 }
 
 // legacyJoinServicesFunc runs the legacy (non-deferred) Ceph join service
