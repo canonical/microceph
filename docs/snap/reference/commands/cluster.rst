@@ -1,3 +1,6 @@
+.. meta::
+   :description: Reference for the microceph cluster command and its subcommands, which manage cluster members, configuration, maintenance and the cluster database.
+
 ===========
 ``cluster``
 ===========
@@ -336,6 +339,11 @@ Flags:
 .. code-block:: none
 
    -f, --force   Forcibly remove the cluster member
+
+Without ``--force``, the node must be reachable and must not have any disks
+left. With ``--force``, the removal proceeds even if the node cannot be
+contacted, which can take a few minutes. Ceph may then still list the monitor
+and the OSDs of the node, see :ref:`recover-failed-node`.
 
 
 ``sql``
